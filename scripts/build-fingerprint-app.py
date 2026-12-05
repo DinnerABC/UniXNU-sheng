@@ -18,7 +18,7 @@ flags=['-Wall','-Wextra','-Werror','-O2','-arch','arm64','-mmacosx-version-min=2
 reader=out/'fingerprint-reader.o'
 run('xcrun','clang',*flags,'-fobjc-arc','-c',source/'FingerprintReader.m','-o',reader)
 manager_source=out/'manager-source';manager_source.mkdir(exist_ok=True);shutil.copy2(source/'FingerprintManager.swift',manager_source/'main.swift')
-run('xcrun','swiftc','-O','-target','arm64-apple-macos26.0','-import-objc-header',source/'FingerprintReader.h','-framework','CryptoTokenKit','-framework','Security',source/'FingerprintIPC.swift',source/'FingerprintIdentity.swift',manager_source/'main.swift',reader,'-o',out/'sheng-fp-manager');shutil.rmtree(manager_source);reader.unlink()
+run('xcrun','swiftc','-O','-target','arm64-apple-macos26.0','-import-objc-header',source/'FingerprintReader.h','-framework','CryptoTokenKit','-framework','Security','-framework','IOKit',source/'FingerprintIPC.swift',source/'FingerprintIdentity.swift',manager_source/'main.swift',reader,'-o',out/'sheng-fp-manager');shutil.rmtree(manager_source);reader.unlink()
 run('xcrun','clang',*flags,source/'FingerprintToken.c','-framework','Security','-framework','CoreFoundation','-o',out/'sheng-fp-token')
 run('xcrun','clang',*flags,root/'scripts/sheng-fp-cli.c','-o',out/'sheng-fp-cli')
 run('xcrun','clang',*flags,'-bundle',source/'pam_sheng_fp.c','-lpam','-o',out/'pam_sheng_fp.so')

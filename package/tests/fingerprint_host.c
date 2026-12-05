@@ -144,7 +144,17 @@ int main(void) {
     sheng_fp_put_le32(req_hdr, SHENG_FP_CTL_MAX_CMD_BYTES + 1u);
     assert(sheng_fp_ctl_parse_req(req_hdr, SHENG_FP_CTL_REQ_HDR_BYTES + SHENG_FP_CTL_MAX_CMD_BYTES + 1u,
                                   SHENG_FP_CTL_MAX_CMD_BYTES, &parsed_len) == -1);
-    assert(SHENG_FP_CTL_LOAD_KM == 3 && SHENG_FP_CTL_SELECT_TA == 4);
+    assert(SHENG_FP_CTL_LOAD_KM == 3 && SHENG_FP_CTL_SELECT_TA == 4 && SHENG_FP_CTL_WAKE_SUBMIT == 5);
+
+    /* Case 8: Kernel wake-submit 2000 ms rate limiter */
+    uint64_t last_wake_ms = 0;
+    assert(sheng_fp_wake_submit_allow(NULL, 1000) == 0);
+    assert(sheng_fp_wake_submit_allow(&last_wake_ms, 1000) == 1);
+    assert(last_wake_ms == 1000);
+    assert(sheng_fp_wake_submit_allow(&last_wake_ms, 1500) == 0);
+    assert(sheng_fp_wake_submit_allow(&last_wake_ms, 2999) == 0);
+    assert(sheng_fp_wake_submit_allow(&last_wake_ms, 3000) == 1);
+    assert(last_wake_ms == 3000);
 
     uint8_t rsp_hdr[SHENG_FP_CTL_RSP_HDR_BYTES];
     sheng_fp_ctl_pack_rsp_hdr(rsp_hdr, -7, 0x80u);

@@ -216,11 +216,13 @@ static int wait_finger_down_and_capture(int fd, unsigned timeout_ms, int quiet)
     uint8_t buf[SHENG_FP_TA_SENSOR_MIN_SIZE];
     int32_t st_rc = -1;
     ShengFpCtlStatus st0;
-    if (fp_get_status(fd, &st0) != 0) return -1;
     if (ta_cmd(fd, SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_WAKEUP_SETUP, buf, sizeof(buf), &st_rc) != 0 || st_rc != 0) {
         fprintf(stderr, "wakeup_setup failed: ta_status=%d (0x%x)\n", st_rc, (uint32_t)st_rc);
         return -1;
     }
+    /* Sample irq_edges baseline AFTER wakeup_setup so any GPIO 40 edge caused by
+     * arming the sensor does not falsely trigger an immediate capture_image. */
+    if (fp_get_status(fd, &st0) != 0) return -1;
     /* UI telemetry only. Never used as an authentication receipt. */
     fprintf(stderr, "SHENG_FP_UI waiting\n");
     fflush(stderr);
@@ -237,6 +239,10 @@ static int wait_finger_down_and_capture(int fd, unsigned timeout_ms, int quiet)
         usleep(25000);
     }
     if (!detected) return 1; /* timeout */
+    /* Allow the finger pad to seat firmly on the narrow side sensor before
+     * capturing, reducing partial/edge captures (e.g. 0xf11fc064) on wake. */
+    usleep(60000);
+    if (fp_cancelled()) return -2;
     if (ta_cmd(fd, SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_CAPTURE_IMAGE, buf, sizeof(buf), &st_rc) != 0) {
         return -1;
     }
@@ -680,15 +686,80 @@ static int provision_hat(int fd, int verbose)
     return 0;
 }
 
+static void abort_enroll_session(int fd)
+{
+    uint8_t buf[SHENG_FP_TA_BIO_MIN_SIZE];
+    int32_t st = -1;
+    (void)ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_END_ENROLL, buf, sizeof(buf), &st);
+}
+
+/* Pre-enrollment duplicate check: if any fingerprint is already enrolled,
+ * capture one touch and run BIO_IDENTIFY before starting BEGIN_ENROLL.
+ * Returns 0 if new finger (or DB empty), 1 if duplicate (*dup_fid_out set), -1 on error/cancel/timeout. */
+static int check_duplicate_before_enroll(int fd, uint32_t *dup_fid_out)
+{
+    uint8_t buf[SHENG_FP_TA_BIO_MIN_SIZE];
+    int32_t st = -1;
+    if (ta_cmd_param(fd, SHENG_FP_TA_TARGET_BIO, BIO_CMD_GET_INDICES, 16u, buf, sizeof(buf), &st) != 0 || st != 0)
+        return 0; /* proceed if index query unavailable */
+    uint32_t count = sheng_fp_get_le32(buf + 0x10);
+    if (count == 0) return 0;
+
+    printf("activity=dupcheck\n");
+    fflush(stdout);
+    if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_BEGIN_IDENTIFY, buf, sizeof(buf), &st) != 0 || st != 0)
+        return 0;
+
+    uint64_t deadline = monotonic_ms() + SHENG_FP_ENROLL_IDLE_MS;
+    int cap = -1;
+    while (monotonic_ms() < deadline) {
+        if (fp_cancelled()) return -1;
+        cap = wait_finger_down_and_capture(fd, (unsigned)(deadline - monotonic_ms()), 0);
+        if (cap != 2) break;
+        usleep(50000);
+    }
+    if (cap != 0) {
+        if (cap == 1) fprintf(stderr, "Enrollment idle timeout: no finger activity for 30 seconds.\n");
+        else if (cap == -2) fprintf(stderr, "Enrollment cancelled; encrypted templates retained\n");
+        else fprintf(stderr, "Fingerprint sensor transport error during duplicate check.\n");
+        return -1;
+    }
+    if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_IDENTIFY, buf, sizeof(buf), &st) == 0) {
+        uint32_t matched = sheng_fp_get_le32(buf + 0x30);
+        uint32_t fid = sheng_fp_get_le32(buf + 0x38);
+        if (st == 0 && matched == 1) {
+            if (dup_fid_out) *dup_fid_out = fid;
+            fprintf(stderr, "Duplicate fingerprint already enrolled (fid=%u)\n", fid);
+            return 1;
+        }
+    }
+    printf("activity=lift\n");
+    fflush(stdout);
+    if (wait_finger_up(fd, SHENG_FP_ENROLL_IDLE_MS) != 0) {
+        fprintf(stderr, "Enrollment idle timeout: finger was not lifted for 30 seconds.\n");
+        return -1;
+    }
+    usleep(150000);
+    return 0;
+}
+
 static int cmd_enroll(int fd, const char *db_path)
 {
     if (ensure_bio_ready(fd, db_path) != 0) return 1;
+    uint32_t dup_fid = 0;
+    int dup_rc = check_duplicate_before_enroll(fd, &dup_fid);
+    if (dup_rc != 0) return 1;
     if (provision_hat(fd, 1) != 0) return 1;
     uint8_t buf[SHENG_FP_TA_BIO_MIN_SIZE];
     int32_t st = -1;
     if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_BEGIN_ENROLL, buf, sizeof(buf), &st) != 0 || st != 0) {
-        fprintf(stderr, "begin_enroll failed: ta_status=%d (0x%x)\n", st, (uint32_t)st);
-        return 1;
+        /* Recover from a stale interrupted enrollment session in the stateful TA. */
+        abort_enroll_session(fd);
+        st = -1;
+        if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_BEGIN_ENROLL, buf, sizeof(buf), &st) != 0 || st != 0) {
+            fprintf(stderr, "begin_enroll failed: ta_status=%d (0x%x)\n", st, (uint32_t)st);
+            return 1;
+        }
     }
     printf("Enrollment started. Repeatedly touch and lift your finger on the side sensor...\n");
     fflush(stdout);
@@ -698,9 +769,10 @@ static int cmd_enroll(int fd, const char *db_path)
     ShengFpEnrollIdle idle;
     sheng_fp_enroll_activity(&idle, monotonic_ms());
     while (!done) {
-        if(fp_cancelled()){fprintf(stderr,"Enrollment cancelled; encrypted templates retained\n");return 1;}
+        if(fp_cancelled()){fprintf(stderr,"Enrollment cancelled; encrypted templates retained\n");abort_enroll_session(fd);return 1;}
         if (sheng_fp_enroll_idle(&idle, monotonic_ms())) {
             fprintf(stderr, "Enrollment idle timeout: no finger activity for 30 seconds.\n");
+            abort_enroll_session(fd);
             return 1;
         }
         printf("Touch #%llu: place finger... ", ++step);
@@ -709,10 +781,12 @@ static int cmd_enroll(int fd, const char *db_path)
         int cap = wait_finger_down_and_capture(fd, remaining_idle, 0);
         if (cap == 1) {
             fprintf(stderr, "Enrollment idle timeout: no finger activity for 30 seconds.\n");
+            abort_enroll_session(fd);
             return 1;
         }
         if (cap < 0) {
             fprintf(stderr, "Fingerprint sensor transport error during enrollment.\n");
+            abort_enroll_session(fd);
             return 1;
         }
         // A detected touch renews the idle period even if its image is rejected.
@@ -720,9 +794,9 @@ static int cmd_enroll(int fd, const char *db_path)
         printf("activity=touch\n");
         if (cap == 0) {
             if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_ENROLL, buf, sizeof(buf), &st) != 0) {
-                fprintf(stderr, "enroll io error\n"); return 1;
+                fprintf(stderr, "enroll io error\n"); abort_enroll_session(fd); return 1;
             }
-            if (st < 0) { fprintf(stderr,"enroll failed: ta_status=%d (0x%x)\n",st,(uint32_t)st); return 1; }
+            if (st < 0) { fprintf(stderr,"enroll failed: ta_status=%d (0x%x)\n",st,(uint32_t)st); abort_enroll_session(fd); return 1; }
             uint32_t remaining = sheng_fp_get_le32(buf + 0x10);
             printf("enroll rc=%d, remaining=%u", st, remaining);
             if (st == 0 && remaining == 0) { printf(" -> COMPLETE!\n"); done=1; }
@@ -731,7 +805,7 @@ static int cmd_enroll(int fd, const char *db_path)
         if (!done) {
             fflush(stdout);
             if (wait_finger_up(fd, SHENG_FP_ENROLL_IDLE_MS) != 0) {
-                fprintf(stderr, "Enrollment idle timeout: finger was not lifted for 30 seconds.\n"); return 1;
+                fprintf(stderr, "Enrollment idle timeout: finger was not lifted for 30 seconds.\n"); abort_enroll_session(fd); return 1;
             }
             sheng_fp_enroll_activity(&idle, monotonic_ms());
             printf("activity=lift\n");
@@ -752,50 +826,66 @@ static int cmd_identify(int fd, unsigned timeout_ms, const char *db_path)
     if (ensure_bio_ready(fd, db_path) != 0) return 1;
     uint8_t buf[SHENG_FP_TA_BIO_MIN_SIZE];
     int32_t st = -1;
-    if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_BEGIN_IDENTIFY, buf, sizeof(buf), &st) != 0 || st != 0) {
-        fprintf(stderr, "begin_identify failed: ta_status=%d (0x%x)\n", st, (uint32_t)st);
-        return 1;
-    }
     printf("Preparing fingerprint verification (timeout %u ms)...\n", timeout_ms);
     fflush(stdout);
     uint64_t capture_deadline = monotonic_ms() + timeout_ms;
-    int cap;
-    do {
-        uint64_t now = monotonic_ms();
-        if (now >= capture_deadline) { cap = 1; break; }
-        cap = wait_finger_down_and_capture(fd, (unsigned)(capture_deadline - now), 0);
-        if (cap != 2) break;
-        /* Wakeup IRQs and rejected images are not fingerprint mismatches.
-         * Re-arm within the original deadline; never extend authentication. */
-        now = monotonic_ms();
-        if (now < capture_deadline)
-            (void)wait_finger_up(fd, (unsigned)((capture_deadline - now) < 250 ? capture_deadline - now : 250));
-        usleep(50000);
-    } while (monotonic_ms() < capture_deadline);
-    if (cap != 0) {
-        fprintf(stderr, "SHENG_FP_UI %s\n", cap == 1 ? "timeout" : "error");
-        printf("No finger captured (rc=%d).\n", cap);
-        return 1;
-    }
-    if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_IDENTIFY, buf, sizeof(buf), &st) != 0) {
-        fprintf(stderr, "identify io error\n");
-        return 1;
-    }
-    uint32_t matched = sheng_fp_get_le32(buf + 0x30);
-    uint32_t fid = sheng_fp_get_le32(buf + 0x38);
-    if (st == 0 && matched == 1) {
-        printf("MATCH! fid=%u (0x%08x)\n", fid, fid);
-        /* Trigger adaptive template update if TA requests it */
-        int32_t ust = -1;
-        if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_IDENTIFY_UPDATE, buf, sizeof(buf), &ust) == 0 &&
-            ust == 0 && sheng_fp_get_le32(buf + 0x10) == 1) {
-            (void)save_encrypted_db(fd, db_path);
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_BEGIN_IDENTIFY, buf, sizeof(buf), &st) != 0 || st != 0) {
+            fprintf(stderr, "begin_identify failed: ta_status=%d (0x%x)\n", st, (uint32_t)st);
+            return 1;
         }
-        return 0;
+        int cap;
+        do {
+            uint64_t now = monotonic_ms();
+            if (now >= capture_deadline) { cap = 1; break; }
+            cap = wait_finger_down_and_capture(fd, (unsigned)(capture_deadline - now), 0);
+            if (cap != 2) break;
+            /* Wakeup IRQs and rejected images are not fingerprint mismatches.
+             * Re-arm within the original deadline; never extend authentication. */
+            now = monotonic_ms();
+            if (now < capture_deadline)
+                (void)wait_finger_up(fd, (unsigned)((capture_deadline - now) < 250 ? capture_deadline - now : 250));
+            usleep(50000);
+        } while (monotonic_ms() < capture_deadline);
+        if (cap != 0) {
+            fprintf(stderr, "SHENG_FP_UI %s\n", cap == 1 ? "timeout" : "error");
+            printf("No finger captured (rc=%d).\n", cap);
+            return 1;
+        }
+        if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_IDENTIFY, buf, sizeof(buf), &st) != 0) {
+            fprintf(stderr, "identify io error\n");
+            return 1;
+        }
+        uint32_t matched = sheng_fp_get_le32(buf + 0x30);
+        uint32_t fid = sheng_fp_get_le32(buf + 0x38);
+        if (st == 0 && matched == 1) {
+            printf("MATCH! fid=%u (0x%08x)\n", fid, fid);
+            /* Trigger adaptive template update if TA requests it */
+            int32_t ust = -1;
+            if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_IDENTIFY_UPDATE, buf, sizeof(buf), &ust) == 0 &&
+                ust == 0 && sheng_fp_get_le32(buf + 0x10) == 1) {
+                (void)save_encrypted_db(fd, db_path);
+            }
+            return 0;
+        }
+        if (st == 0) {
+            /* Clean non-match of an unrecognized finger: do not retry. */
+            fprintf(stderr, "SHENG_FP_UI no-match\n");
+            printf("NO MATCH (ta_status=%d, matched=%u, fid=%u)\n", st, matched, fid);
+            dump_words(buf, sizeof(buf), 0x40);
+            return 1;
+        }
+        /* Non-zero ta_status (e.g. 0xf11fc064 partial/low-quality image): retry within deadline. */
+        if (attempt + 1 < 3 && monotonic_ms() + 200 < capture_deadline) {
+            printf("Retryable identify image error (ta_status=%d, 0x%x); retrying...\n", st, (uint32_t)st);
+            usleep(120000);
+            continue;
+        }
+        fprintf(stderr, "SHENG_FP_UI error\n");
+        printf("IDENTIFY ERROR (ta_status=%d, matched=%u, fid=%u)\n", st, matched, fid);
+        dump_words(buf, sizeof(buf), 0x40);
+        return 1;
     }
-    fprintf(stderr, "SHENG_FP_UI %s\n", st == 0 ? "no-match" : "error");
-    printf("%s (ta_status=%d, matched=%u, fid=%u)\n", st == 0 ? "NO MATCH" : "IDENTIFY ERROR", st, matched, fid);
-    dump_words(buf, sizeof(buf), 0x40);
     return 1;
 }
 

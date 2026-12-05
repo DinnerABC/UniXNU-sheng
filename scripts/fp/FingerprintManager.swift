@@ -220,7 +220,9 @@ do {
             while let end=pending.firstIndex(of:"\n") {
                 let line=String(pending[..<end]);pending=String(pending[pending.index(after:end)...])
                 if line.contains("activity=") {
-                    if line.contains("activity=lift") {
+                    if line.contains("activity=dupcheck") {
+                        try update("请先轻触侧边指纹键，检查是否为重复指纹…",0,"dupcheck")
+                    } else if line.contains("activity=lift") {
                         try update("请再次按下手指，逐步变换角度",amount,"lift")
                     } else {
                         pulseCount += 1
@@ -236,8 +238,19 @@ do {
         }
         process.waitUntilExit()
         guard process.terminationStatus==0 else {
+            if all.contains("Duplicate fingerprint already enrolled") {
+                if let m = all.range(of: "fid=[0-9]+", options: .regularExpression) {
+                    let dupId = String(all[m].dropFirst(4))
+                    let namesURL = db.appendingPathComponent("names.json")
+                    let savedNames = (try? JSONSerialization.jsonObject(with: Data(contentsOf: namesURL))) as? [String: String] ?? [:]
+                    let label = savedNames[dupId] ?? "指纹 #\(dupId)"
+                    throw FPIPCError(message: "该指纹已录入（\(label)），请更换其他手指")
+                }
+                throw FPIPCError(message: "该指纹已录入，请更换其他手指")
+            }
             let errors=all.split(separator:"\n").filter {let s=$0.lowercased();return ["failed","error","unexpected","busy","timeout","did not complete"].contains(where:{s.contains($0)})}
-            fail(errors.suffix(3).joined(separator:"\n").isEmpty ? "指纹操作失败或超时" : errors.suffix(3).joined(separator:"\n"))
+            let message=errors.suffix(3).joined(separator:"\n").isEmpty ? "指纹操作失败或超时" : errors.suffix(3).joined(separator:"\n")
+            throw FPIPCError(message:message)
         };return all
     }
     let namesURL=db.appendingPathComponent("names.json");var names=[String:String]()

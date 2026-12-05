@@ -1,10 +1,19 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #import "FingerprintReader.h"
 #import <CryptoTokenKit/CryptoTokenKit.h>
+#import <IOKit/IOKitLib.h>
 #import <Security/Security.h>
 #include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/kern_control.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sys_domain.h>
+#include <sys/time.h>
 #include <unistd.h>
+#include "../../package/ShengFingerprint.h"
+#include "FingerprintPolicy.h"
+#include "FingerprintWakePolicy.h"
 
 // Board transport SPI, pinned to the installed macOS profile. Authentication
 // and token objects use CTK's normal smart-card path. Never change authdb here.
@@ -19,6 +28,102 @@
 - (BOOL)setupWithName:(NSString *)name delegate:(id)delegate;
 - (void)cardPresent:(BOOL)present;
 @end
+static BOOL cfDictBool(CFDictionaryRef dict, CFStringRef key, BOOL fallback) {
+    if (!dict) return fallback;
+    CFTypeRef v = CFDictionaryGetValue(dict, key);
+    if (!v) return fallback;
+    if (CFGetTypeID(v) == CFBooleanGetTypeID()) return CFBooleanGetValue((CFBooleanRef)v) ? YES : NO;
+    if (CFGetTypeID(v) == CFNumberGetTypeID()) {
+        int n = 0;
+        if (CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &n)) return n != 0;
+    }
+    return fallback;
+}
+static BOOL consoleScreenIsLocked(void) {
+    io_registry_entry_t root = IORegistryGetRootEntry(kIOMainPortDefault);
+    if (root == IO_OBJECT_NULL) return NO;
+    CFTypeRef users = IORegistryEntryCreateCFProperty(root, CFSTR("IOConsoleUsers"), kCFAllocatorDefault, 0);
+    IOObjectRelease(root);
+    if (!users || CFGetTypeID(users) != CFArrayGetTypeID()) {
+        if (users) CFRelease(users);
+        return NO;
+    }
+    BOOL locked = NO;
+    CFArrayRef arr = (CFArrayRef)users;
+    CFIndex count = CFArrayGetCount(arr);
+    for (CFIndex i = 0; i < count; ++i) {
+        CFTypeRef item = CFArrayGetValueAtIndex(arr, i);
+        if (!item || CFGetTypeID(item) != CFDictionaryGetTypeID()) continue;
+        CFDictionaryRef d = (CFDictionaryRef)item;
+        if (cfDictBool(d, CFSTR("kCGSSessionOnConsoleKey"), NO)) {
+            locked = cfDictBool(d, CFSTR("CGSSessionScreenIsLocked"), NO);
+            break;
+        }
+    }
+    CFRelease(users);
+    return locked;
+}
+static BOOL servicePowerStateAwake(const char *className, int minAwakeState) {
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(className));
+    if (svc == IO_OBJECT_NULL) return YES;
+    BOOL awake = YES;
+    CFTypeRef pm = IORegistryEntryCreateCFProperty(svc, CFSTR("IOPowerManagement"), kCFAllocatorDefault, 0);
+    IOObjectRelease(svc);
+    if (pm && CFGetTypeID(pm) == CFDictionaryGetTypeID()) {
+        CFTypeRef cur = CFDictionaryGetValue((CFDictionaryRef)pm, CFSTR("CurrentPowerState"));
+        if (cur && CFGetTypeID(cur) == CFNumberGetTypeID()) {
+            int state = minAwakeState;
+            if (CFNumberGetValue((CFNumberRef)cur, kCFNumberIntType, &state)) awake = (state >= minAwakeState);
+        }
+    }
+    if (pm) CFRelease(pm);
+    return awake;
+}
+static BOOL displayIsAwake(void) {
+    return servicePowerStateAwake("IODisplayWrangler", 2) && servicePowerStateAwake("IOPMrootDomain", 1);
+}
+static int openFpControl(void) {
+    int fd = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
+    if (fd < 0) return -1;
+    struct timeval tv = {.tv_sec = 2, .tv_usec = 0};
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct ctl_info info;
+    memset(&info, 0, sizeof(info));
+    strlcpy(info.ctl_name, SHENG_FP_CTL_NAME, sizeof(info.ctl_name));
+    if (ioctl(fd, CTLIOCGINFO, &info) < 0) { close(fd); return -1; }
+    struct sockaddr_ctl addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sc_len = sizeof(addr);
+    addr.sc_family = AF_SYSTEM;
+    addr.ss_sysaddr = AF_SYS_CONTROL;
+    addr.sc_id = info.ctl_id;
+    addr.sc_unit = 0;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) { close(fd); return -1; }
+    return fd;
+}
+static BOOL getFpStatus(int fd, ShengFpCtlStatus *st) {
+    socklen_t len = sizeof(*st);
+    memset(st, 0, sizeof(*st));
+    return getsockopt(fd, SYSPROTO_CONTROL, SHENG_FP_CTL_GET_STATUS, st, &len) == 0;
+}
+static BOOL armFpWakeup(int fd) {
+    uint8_t req[SHENG_FP_CTL_REQ_HDR_BYTES + SHENG_FP_TA_SENSOR_MIN_SIZE];
+    uint8_t rsp[SHENG_FP_CTL_RSP_HDR_BYTES + SHENG_FP_TA_SENSOR_MIN_SIZE];
+    sheng_fp_put_le32(req, SHENG_FP_TA_SENSOR_MIN_SIZE);
+    sheng_fp_pack_ta_cmd(req + SHENG_FP_CTL_REQ_HDR_BYTES, SHENG_FP_TA_SENSOR_MIN_SIZE,
+                         SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_WAKEUP_SETUP, SHENG_FP_TA_SENSOR_MIN_SIZE);
+    if (send(fd, req, sizeof(req), 0) != (ssize_t)sizeof(req)) return NO;
+    ssize_t n = recv(fd, rsp, sizeof(rsp), 0);
+    if (n < (ssize_t)SHENG_FP_CTL_RSP_HDR_BYTES) return NO;
+    int32_t taStatus = -1;
+    uint32_t payloadLen = 0;
+    if (sheng_fp_ctl_parse_rsp_hdr(rsp, (size_t)n, &taStatus, &payloadLen) != 0) return NO;
+    return taStatus == 0;
+}
+static BOOL triggerWakeSubmit(int fd) {
+    return setsockopt(fd, SYSPROTO_CONTROL, SHENG_FP_CTL_WAKE_SUBMIT, NULL, 0) == 0;
+}
 static NSData *readCertificateAt(const char *path) {
     int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
     if(fd<0)return nil;
@@ -47,7 +152,15 @@ static void readerState(BOOL registered,BOOL present,NSString *error){
 @interface TKSmartCardUserInteractionForSecurePINVerification (ShengRequest)
 @property(readonly) NSData *APDU;
 @end
-@interface ShengFingerprintReader : NSObject
+@interface ShengFingerprintReader : NSObject {
+    ShengFpWakePolicyState _wakePolicy;
+    int _wakeCtlFd;
+    BOOL _wakeArmed;
+    uint32_t _wakeBaselineEdges;
+    NSTimeInterval _lastLockPoll;
+    BOOL _cachedLocked;
+    BOOL _cachedAwake;
+}
 @property TKSmartCardSlotEngine *engine;
 @property(copy) NSData *(^signDigest)(NSData *);
 @property(copy) BOOL (^verify)(void);
@@ -63,27 +176,45 @@ static void readerState(BOOL registered,BOOL present,NSString *error){
 - (void)cancelVerification;
 - (BOOL)identityIsCurrent:(NSData *)certificate;
 @property NSData *certificate;
+@property dispatch_queue_t presenceQueue;
 @property dispatch_source_t timer;
+@property dispatch_source_t wakeTimer;
 @property BOOL selected;
 @property NSData *pendingResponse;
 - (void)refresh;
+- (void)pollLockscreenTouch;
 - (NSData *)responseChunk:(NSUInteger)maximum;
 @end
 @implementation ShengFingerprintReader
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _wakeCtlFd = -1;
+    }
+    return self;
+}
 - (BOOL)identityIsCurrent:(NSData *)certificate {
-    return access("/var/db/sheng-fp/smartcard_disabled",F_OK)!=0&&[certificate isEqual:readCertificate()];
+    return access("/var/db/sheng-fp/smartcard_disabled",F_OK)!=0&&
+           !sheng_fp_wake_is_temp_withdrawn(&_wakePolicy,NSProcessInfo.processInfo.systemUptime)&&
+           [certificate isEqual:readCertificate()];
 }
 - (void)cancelVerification {
     @synchronized(self){self.receipt=nil;self.generation++;}
     if(self.cancel)self.cancel();
 }
 - (void)refresh {
+    NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
     BOOL expired=NO;
-    @synchronized(self){if(self.receipt&&NSProcessInfo.processInfo.systemUptime>=self.receiptExpires)expired=YES;}
+    BOOL locked=consoleScreenIsLocked();
+    BOOL tempWithdrawn=NO;
+    @synchronized(self){
+        if(self.receipt&&now>=self.receiptExpires)expired=YES;
+        tempWithdrawn=sheng_fp_wake_refresh_fallback(&_wakePolicy,locked?1:0,now)!=0;
+    }
     if(expired)[self cancelVerification];
     // Pairing makes one native token available to login, lock and authorization.
     // macOS selects the authentication policy; no custom login mechanisms.
-    BOOL enabled=access("/var/db/sheng-fp/smartcard_disabled",F_OK)!=0;
+    BOOL enabled=access("/var/db/sheng-fp/smartcard_disabled",F_OK)!=0&&!tempWithdrawn;
     NSData *cert=enabled?readCertificate():nil;
     NSData *management=cert?readAgreementCertificate():nil;
     BOOL sameManagement=(management==nil&&self.agreementCertificate==nil)||[management isEqual:self.agreementCertificate];
@@ -92,7 +223,76 @@ static void readerState(BOOL registered,BOOL present,NSString *error){
     if(self.certificate)[self.engine cardPresent:NO];
     self.selected=NO;self.pendingResponse=nil;self.certificate=cert;self.agreementCertificate=management;
     if(cert)[self.engine cardPresent:YES];
-    readerState(YES,cert!=nil,nil);
+    readerState(YES,cert!=nil,tempWithdrawn?@"Temporary password fallback after failed touches":nil);
+}
+- (void)pollLockscreenTouch {
+    NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+    if(now-_lastLockPoll>=0.25||_lastLockPoll==0){
+        _cachedLocked=consoleScreenIsLocked();
+        _cachedAwake=_cachedLocked?displayIsAwake():NO;
+        _lastLockPoll=now;
+    }
+    BOOL enabled=access("/var/db/sheng-fp/smartcard_disabled",F_OK)!=0;
+    BOOL canWatch=NO;
+    @synchronized(self){
+        canWatch=sheng_fp_wake_should_watch(&_wakePolicy,_cachedLocked?1:0,_cachedAwake?1:0,
+            (enabled&&self.certificate!=nil)?1:0,self.verifying?1:0,self.receipt!=nil?1:0,now)!=0;
+    }
+    if(!canWatch){
+        _wakeArmed=NO;
+        return;
+    }
+    if(_wakeCtlFd<0){
+        _wakeCtlFd=openFpControl();
+        if(_wakeCtlFd<0)return;
+    }
+    if(!_wakeArmed){
+        int opLock=fp_operation_lock();
+        if(opLock<0)return;
+        ShengFpCtlStatus st0;
+        BOOL armed=armFpWakeup(_wakeCtlFd)&&getFpStatus(_wakeCtlFd,&st0);
+        close(opLock); // Never hold operation lock while idle-polling.
+        if(armed){
+            _wakeBaselineEdges=st0.irq_edges;
+            _wakeArmed=YES;
+        }else{
+            close(_wakeCtlFd);
+            _wakeCtlFd=-1;
+        }
+        return;
+    }
+    ShengFpCtlStatus cur;
+    if(!getFpStatus(_wakeCtlFd,&cur)){
+        close(_wakeCtlFd);
+        _wakeCtlFd=-1;
+        _wakeArmed=NO;
+        return;
+    }
+    if(cur.irq_edges==_wakeBaselineEdges)return;
+    // Re-verify live lockscreen, display power, and operation lock before tapping Return.
+    BOOL lockedNow=consoleScreenIsLocked();
+    BOOL awakeNow=lockedNow?displayIsAwake():NO;
+    _cachedLocked=lockedNow;_cachedAwake=awakeNow;_lastLockPoll=now;
+    int opLock=fp_operation_lock();
+    if(opLock<0){
+        _wakeArmed=NO;
+        return;
+    }
+    close(opLock);
+    BOOL submit=NO;
+    @synchronized(self){
+        if(sheng_fp_wake_should_watch(&_wakePolicy,lockedNow?1:0,awakeNow?1:0,
+            (access("/var/db/sheng-fp/smartcard_disabled",F_OK)!=0&&self.certificate!=nil)?1:0,
+            self.verifying?1:0,self.receipt!=nil?1:0,now)){
+            sheng_fp_wake_record_submit(&_wakePolicy,now);
+            submit=YES;
+        }
+    }
+    _wakeArmed=NO;
+    if(submit){
+        BOOL ok=triggerWakeSubmit(_wakeCtlFd);
+        NSLog(@"Sheng reader lockscreen touch edge %u->%u wake-submit=%d",_wakeBaselineEdges,cur.irq_edges,ok);
+    }
 }
 - (TKSmartCardATR *)engineResetCard:(id)engine {
     (void)engine;[self cancelVerification];self.selected=NO;self.pendingResponse=nil;
@@ -138,6 +338,9 @@ static void readerState(BOOL registered,BOOL present,NSString *error){
     NSLog(@"Sheng reader OpenHanko VERIFY starting hardware operation");
     BOOL success=agreement?(self.verifyAgreement&&self.verifyAgreement()):(self.verify&&self.verify());
     NSData *response=nil;
+    BOOL locked=consoleScreenIsLocked();
+    BOOL triggeredFallback=NO;
+    NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
     @synchronized(self){
         self.verifying=NO;
         success=success&&generation==self.generation&&self.selected&&
@@ -145,11 +348,17 @@ static void readerState(BOOL registered,BOOL present,NSString *error){
         if(success){
             uint8_t receipt[16];arc4random_buf(receipt,sizeof(receipt));
             self.receipt=[NSData dataWithBytes:receipt length:sizeof(receipt)];
-            self.receiptExpires=NSProcessInfo.processInfo.systemUptime+8;self.agreementReceipt=agreement;
+            self.receiptExpires=now+8;self.agreementReceipt=agreement;
             response=reply(self.receipt,0x9000);
         }else{[self cancelVerification];response=reply(nil,0x6985);}
+        triggeredFallback=sheng_fp_wake_record_verify(&_wakePolicy,success?1:0,locked?1:0,now)!=0;
     }
     NSLog(@"Sheng reader OpenHanko VERIFY completed success=%d",success);
+    if(triggeredFallback){
+        NSLog(@"Sheng reader reached %u consecutive lockscreen failures; temporarily withdrawing smartcard for %u s",
+              SHENG_FP_MAX_LOCK_FAILURES,(unsigned)SHENG_FP_TEMP_WITHDRAW_SEC);
+        if(self.presenceQueue)dispatch_async(self.presenceQueue,^{[self refresh];});
+    }
     return response;
 }
 - (NSData *)engine:(id)engine transmit:(NSData *)command {
@@ -227,9 +436,14 @@ void sheng_fp_reader_start_with_agreement(BOOL (^verify)(void),NSData *(^signDig
                 }
                 readerState(YES,NO,nil);
                 dispatch_queue_t queue=dispatch_queue_create("org.unixnu.sheng.fingerprint.presence",DISPATCH_QUEUE_SERIAL);
+                reader.presenceQueue=queue;
                 reader.timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,queue);
                 dispatch_source_set_timer(reader.timer,DISPATCH_TIME_NOW,NSEC_PER_SEC,NSEC_PER_SEC/10);
                 dispatch_source_set_event_handler(reader.timer,^{[reader refresh];});dispatch_resume(reader.timer);
+                dispatch_queue_t wakeQueue=dispatch_queue_create("org.unixnu.sheng.fingerprint.wakewatch",DISPATCH_QUEUE_SERIAL);
+                reader.wakeTimer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,wakeQueue);
+                dispatch_source_set_timer(reader.wakeTimer,DISPATCH_TIME_NOW,50*NSEC_PER_MSEC,10*NSEC_PER_MSEC);
+                dispatch_source_set_event_handler(reader.wakeTimer,^{[reader pollLockscreenTouch];});dispatch_resume(reader.wakeTimer);
             }
         });
     });

@@ -27,6 +27,7 @@ int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length) __attr
 void sheng_fw_close(void *handle) __attribute__((weak_import));
 int native_ufs_query_desc(uint8_t idn, uint8_t index, void *dst, uint32_t max_bytes, uint32_t *actual_bytes) __attribute__((weak_import));
 int native_ufs_rpmb_scsi(const uint8_t *cdb, uint32_t cdb_len, int direction, void *buf, uint32_t bytes, uint32_t *scsi_status) __attribute__((weak_import));
+bool native_hid_keyboard_tap_return(void) __attribute__((weak_import));
 }
 
 // [0] stage, [1] powered, [2] resets, [3] irq_level, [4] irq_edges, [5] rail_found, [6] last_error, [7] boot_ms
@@ -175,6 +176,7 @@ struct FpHw {
     uint32_t kmController;
     IOLock *cmdLock;
     kern_ctl_ref ctlRef;
+    uint64_t lastWakeSubmitMs;
 };
 FpHw gFp;
 
@@ -824,6 +826,16 @@ errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data,
         if (sel != SHENG_FP_TA_SEL_FPC && sel != SHENG_FP_TA_SEL_KM) return EINVAL;
         static_cast<FpCtlClient *>(unitinfo)->taSel = sel;
         return 0;
+    }
+    if (opt == SHENG_FP_CTL_WAKE_SUBMIT) {
+        if (!gFp.cmdLock || !&native_hid_keyboard_tap_return) return ENXIO;
+        IOLockLock(gFp.cmdLock);
+        const bool allowed = sheng_fp_wake_submit_allow(&gFp.lastWakeSubmitMs, nowMs()) != 0;
+        IOLockUnlock(gFp.cmdLock);
+        if (!allowed) return EAGAIN;
+        const bool ok = native_hid_keyboard_tap_return();
+        if (ok) IOLog("[fingerprint] wake-submit return tapped\n");
+        return ok ? 0 : ENXIO;
     }
     return ENOPROTOOPT;
 }

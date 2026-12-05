@@ -21,11 +21,15 @@ with tempfile.TemporaryDirectory() as tmp:
  subprocess.run([str(exe)],check=True)
 with tempfile.TemporaryDirectory() as tmp:
  exe=Path(tmp)/'ctk'
- subprocess.run(['xcrun','clang','-Wall','-Wextra','-Werror','-fobjc-arc','-framework','Foundation','-framework','CryptoTokenKit','-framework','Security',str(root/'package/tests/fingerprint_ctk_host.m'),str(root/'scripts/fp/OpenHankoAuthOperation.m'),'-o',str(exe)],check=True)
+ subprocess.run(['xcrun','clang','-Wall','-Wextra','-Werror','-fobjc-arc','-framework','Foundation','-framework','CryptoTokenKit','-framework','Security','-framework','IOKit',str(root/'package/tests/fingerprint_ctk_host.m'),str(root/'scripts/fp/OpenHankoAuthOperation.m'),'-o',str(exe)],check=True)
  subprocess.run([str(exe)],check=True)
 with tempfile.TemporaryDirectory() as tmp:
  exe=Path(tmp)/'token-session'
  subprocess.run(['xcrun','clang','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',str(root/'package/tests/fingerprint_token_session_host.c'),'-o',str(exe)],check=True)
+ subprocess.run([str(exe)],check=True)
+with tempfile.TemporaryDirectory() as tmp:
+ exe=Path(tmp)/'wake-policy'
+ subprocess.run(['clang','-std=gnu11','-Wall','-Wextra','-Werror','-O1','-g','-fsanitize=address,undefined',str(root/'package/tests/fingerprint_wake_policy_host.c'),'-o',str(exe)],check=True)
  subprocess.run([str(exe)],check=True)
 for name in ['install.sh','uninstall.sh','bootstrap.sh']:
  subprocess.run(['sh','-n',str(root/'scripts/fp'/name)],check=True)

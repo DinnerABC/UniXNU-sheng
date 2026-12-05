@@ -64,6 +64,8 @@ enum {
 #define SHENG_FP_CTL_RESET          2
 #define SHENG_FP_CTL_LOAD_KM        3
 #define SHENG_FP_CTL_SELECT_TA      4
+#define SHENG_FP_CTL_WAKE_SUBMIT    5
+#define SHENG_FP_WAKE_SUBMIT_COOLDOWN_MS 2000u
 #define SHENG_FP_TA_SEL_FPC         0u
 #define SHENG_FP_TA_SEL_KM          1u
 #define SHENG_FP_CTL_MIN_CMD_BYTES  4u
@@ -356,6 +358,16 @@ static inline int sheng_fp_run(const ShengFpIo *io, ShengFpState *st, const Shen
 }
 
 /* Observe polled or interrupt-driven IRQ pin transitions with bounded debounce. Returns 1 on a new rising edge. */
+/* Fixed single-action Return wake-submit rate limiter (minimum 2000 ms between submissions).
+ * Returns 1 and updates *last_ms when allowed; returns 0 when rate-limited. */
+static inline int sheng_fp_wake_submit_allow(uint64_t *last_ms, uint64_t now_ms)
+{
+    if (!last_ms) return 0;
+    if (*last_ms && now_ms >= *last_ms && (now_ms - *last_ms) < SHENG_FP_WAKE_SUBMIT_COOLDOWN_MS) return 0;
+    *last_ms = now_ms ? now_ms : 1u;
+    return 1;
+}
+
 static inline int sheng_fp_observe_irq(ShengFpState *st, uint32_t raw_level, uint64_t now_ms)
 {
     if (!st || st->stage != ShengFpStageReady) return 0;
