@@ -148,16 +148,36 @@ static void vdm_next(ShengChargeAuth *a, uint64_t now) {
         a->due_ms = now + VdmReadDigestDelayMs;
     }
 }
+static uint32_t slave_authentic_prop(const ShengChargeAuth *a) {
+    return (uint32_t)SlaveAuthentic + a->prop_shift;
+}
+static uint32_t diag_prop(const ShengChargeAuth *a, unsigned idx) {
+    const uint32_t prop = diagnostic_properties[idx];
+    return prop == 0xe7u ? prop + a->prop_shift : prop;
+}
 void sheng_charge_auth_init(ShengChargeAuth *a, const ShengChargeCrypto *crypto) {
     memset(a, 0, sizeof *a);
     if (crypto) {a->crypto = *crypto; a->enabled = crypto->random && crypto->hmac;}
+}
+void sheng_charge_auth_set_prop_shift(ShengChargeAuth *a, uint8_t shift) {
+    shift = shift ? 1u : 0u;
+    if (a->prop_shift == shift) return;
+    a->prop_shift = shift;
+    if (a->online && !a->pending && (a->state == ChargeDone || a->state == ChargeFailed) && (a->gauge_verified & 2u)) {
+        a->gauge_verified &= ~2u;
+        a->slave = 1;
+        a->tries = 0;
+        a->state = ChargeGaugeCheck;
+        a->due_ms = 0;
+    }
 }
 void sheng_charge_auth_reconnect(ShengChargeAuth *a, uint64_t now) {
     const ShengChargeCrypto crypto = a->crypto;
     const uint32_t generation = a->generation, pending = a->pending, opcode = a->opcode,
                    property = a->property, bytes = a->pending_bytes;
+    const uint8_t prop_shift = a->prop_shift;
     sheng_charge_auth_init(a, &crypto);
-    a->generation = generation; a->due_ms = now;
+    a->generation = generation; a->due_ms = now; a->prop_shift = prop_shift;
     if (pending) {
         a->pending = a->cancelled = 1;
         a->opcode = opcode; a->property = property; a->pending_bytes = bytes;
@@ -205,14 +225,14 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
     if ((a->state == ChargeDone || a->state == ChargeFailed) && a->diagnostic_due) diagnostics(a, a->result);
     switch (a->state) {
     case ChargeGaugeCheck:
-        return scalar(a, out, Get, a->slave ? SlaveAuthentic : Authentic, 0);
+        return scalar(a, out, Get, a->slave ? slave_authentic_prop(a) : Authentic, 0);
     case ChargeGaugeChallenge:
         a->crypto.random(a->challenge, 32); a->tries++;
         request(a, out, Set, VerifyDigest, 52); memcpy(out + 16, a->challenge, 32); out[48] = a->slave; return 52;
     case ChargeGaugeDigest:
         request(a, out, Get, VerifyDigest, 52); out[48] = a->slave; return 52;
     case ChargeGaugeMark:
-        return scalar(a, out, Set, a->slave ? SlaveAuthentic : Authentic, 1);
+        return scalar(a, out, Set, a->slave ? slave_authentic_prop(a) : Authentic, 1);
     case ChargeCheckPdVerified:
         return scalar(a, out, Get, PdVerified, 0);
     case ChargeCheckFastchg:
@@ -260,7 +280,7 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
         return scalar(a, out, Set, PdVerified, a->adapter_verified);
     case ChargeDiagnostics:
         if (a->diagnostic_cursor < ChargeDiagnosticCount)
-            return scalar(a, out, Get, diagnostic_properties[a->diagnostic_cursor], 0);
+            return scalar(a, out, Get, diag_prop(a, a->diagnostic_cursor), 0);
         a->state = a->result ? ChargeFailed : ChargeDone;
         a->due_ms = now + 30000;
         return 0;

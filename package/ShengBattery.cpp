@@ -572,6 +572,7 @@ class ShengBattery : public IOPMPowerSource {
     }
     void handle(int result) {
         if (result == BmCycleDone) {
+            sheng_charge_auth_set_prop_shift(&auth, bm.xm_prop_shift);
             publish();
             if (!observeCable() && (bm.valid >> BmUsbOnline) & 1) {
                 int type = (bm.valid >> BmUsbAdapter) & 1 ? bm.value[BmUsbAdapter] : 0;

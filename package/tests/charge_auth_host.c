@@ -452,11 +452,56 @@ static void sharkywoa_parity(void) {
         require(a.fg1_late_done && (a.gauge_verified & 3u) == 3u, "Late FG1 retry did not verify FG1");
     }
 }
+static void hyperos4_prop_shift(void) {
+    const ShengChargeCrypto crypto = {random_bytes, hmac};
+    ShengChargeAuth a;
+    uint8_t request[SHENG_CHARGE_REQUEST_BYTES], reply[SHENG_CHARGE_REQUEST_BYTES];
+    struct firmware f = {0};
+    unsigned saw_a5 = 0, saw_a6_get = 0, saw_a6_set = 0, saw_e7 = 0, saw_e8 = 0;
+    sheng_charge_auth_init(&a, &crypto);
+    sheng_charge_auth_set_prop_shift(&a, 1);
+    sheng_charge_auth_observe(&a, 1, 6, 0);
+    uint64_t now = 0;
+    for (unsigned g = 0; g < 300 && a.state != ChargeDone && a.state != ChargeFailed; ++g) {
+        if (a.state == ChargeHostRole) a.host_ready = 1;
+        if (now < a.due_ms) now = a.due_ms;
+        unsigned n = sheng_charge_auth_next(&a, now, request);
+        if (!n) continue;
+        uint32_t op = word(request + 8), prop = word(request + (n == 24 ? 16 : 12));
+        if (prop == 0xa5) saw_a5++;
+        if (op == 0x50 && prop == 0xa6) saw_a6_get++;
+        if (op == 0x51 && prop == 0xa6) saw_a6_set++;
+        if (prop == 0xe7) saw_e7++;
+        if (prop == 0xe8) saw_e8++;
+        /* Translate OS4 wire prop back for the OS3 firmware mock. */
+        if (prop == 0xa6) store(request + (n == 24 ? 16 : 12), 0xa5);
+        if (prop == 0xe8) store(request + (n == 24 ? 16 : 12), 0xe7);
+        unsigned rn = answer(&f, request, n, reply);
+        if (word(reply + 12) == 0xa5) store(reply + 12, 0xa6);
+        if (word(reply + 12) == 0xe7) store(reply + 12, 0xe8);
+        require(sheng_charge_auth_receive(&a, reply, rn, now), "OS4 shifted reply rejected");
+    }
+    require(a.state == ChargeDone && (a.gauge_verified & 3u) == 3u && a.adapter_verified == 1,
+            "OS4 shifted auth did not complete");
+    require(!saw_a5 && saw_a6_get == 1 && saw_a6_set == 1 && !saw_e7 && saw_e8 == 1,
+            "OS4 shifted auth used wrong wire property IDs");
+    /* Reconnect preserves prop_shift. */
+    sheng_charge_auth_reconnect(&a, now + 10);
+    require(a.prop_shift == 1, "reconnect dropped prop_shift");
+    /* Late shift 0 -> 1 after ChargeDone forces FG2 re-verification against 0xa6. */
+    sheng_charge_auth_init(&a, &crypto);
+    sheng_charge_auth_observe(&a, 1, 6, 0);
+    a.state = ChargeDone; a.gauge_verified = 3; a.adapter_verified = 1;
+    sheng_charge_auth_set_prop_shift(&a, 1);
+    require(a.state == ChargeGaugeCheck && a.slave == 1 && (a.gauge_verified & 2u) == 0,
+            "late prop_shift 0->1 did not re-check FG2");
+}
 int main(void) {
     struct firmware authentic={.require_host_for_svid=1}, mismatch={.corrupt=1, .require_host_for_svid=1}, standard_pps={.non_xiaomi=1};
     run(&authentic); run(&mismatch); run(&standard_pps);
     reconnect();
     delayed_svid_and_throttle();
     sharkywoa_parity();
-    puts("PASS charge authentication: Linux word order, HMAC, PPS, host-role-before-SVID, replacement sources, delayed retry, diagnostic throttle and SharkyWoA 1:1 parity");
+    hyperos4_prop_shift();
+    puts("PASS charge authentication: Linux word order, HMAC, PPS, host-role-before-SVID, replacement sources, delayed retry, diagnostic throttle, HyperOS 4 prop shift and SharkyWoA 1:1 parity");
 }

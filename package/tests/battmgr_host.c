@@ -42,7 +42,7 @@ static uint32_t answer(const uint8_t *request, uint8_t *out)
         CHECK(property < 256);
         put32(out + 16, (uint32_t)board[property]); put32(out + 20, !board_answers);
     } else if (opcode == SHENG_BATTMGR_OP_BOARD_SET) {
-        if (property == SHENG_BATTMGR_KEYBOARD_PLUGIN) {
+        if (property == SHENG_BATTMGR_KEYBOARD_PLUGIN || property == SHENG_BATTMGR_KEYBOARD_PLUGIN_OS4) {
             keyboard_set_value = le32(request + 20);
             keyboard_set_count++;
             put32(out + 16, keyboard_set_value); put32(out + 20, keyboard_set_result);
@@ -160,7 +160,7 @@ int main(void)
     sheng_battmgr_refresh(&b, 0);
     run_cycle(&b);
     sheng_battmgr_snapshot(&b, &s);
-    CHECK(b.errors == errors_before + 10 && s.temperature == 0 && !((b.valid >> BmTemperature) & 1));
+    CHECK(b.errors == errors_before + 11 && s.temperature == 0 && !((b.valid >> BmTemperature) & 1));
     failing_battery = 0xffffffffu;
 
     /* The fixed out-of-range temperature the firmware answers without a reading is no temperature. */
@@ -241,10 +241,14 @@ int main(void)
     sheng_battmgr_snapshot(&b, &s);
     CHECK(!s.present && !s.external && s.percent == 0 && s.time_to_empty_min == -1);
 
-    /* Keyboard attachment precedes reads, coalesces changes and survives an in-flight older state. */
+    /* Keyboard attachment waits for the first refresh (HyperOS 3/4 XM_PROP probe), coalesces changes and survives an in-flight older state. */
     sheng_battmgr_init(&b);
     CHECK(b.keyboard_wanted == -1 && b.keyboard_acked == -1 && b.keyboard_in_flight == -1);
     sheng_battmgr_keyboard(&b, 1);
+    CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) != 0x51);  /* first cycle runs before keyboard write */
+    sheng_battmgr_timeout(&b);  /* finish the remaining fields of cycle 1 */
+    while (b.cursor != 0xff) {CHECK(sheng_battmgr_next(&b, request) == 24); sheng_battmgr_timeout(&b);}
+    CHECK(b.cycles_done == 1);
     CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == 0x51 && le32(request + 16) == 0xe4 && le32(request + 20) == 1);
     CHECK(sheng_battmgr_next(&b, reply) == 0);
     sheng_battmgr_keyboard(&b, 0);  /* detach before the attach reply */
@@ -263,7 +267,7 @@ int main(void)
     sheng_battmgr_timeout(&b); run_cycle(&b); run_cycle(&b);
 
     /* A timed-out write may have taken effect: reverting to the previous state still needs an explicit write. */
-    sheng_battmgr_init(&b); sheng_battmgr_keyboard(&b, 0);
+    sheng_battmgr_init(&b); sheng_battmgr_refresh(&b, 1); run_cycle(&b); sheng_battmgr_keyboard(&b, 0);
     CHECK(sheng_battmgr_next(&b, request) == 24); answer(request, reply);
     CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
     run_cycle(&b); run_cycle(&b);
@@ -274,13 +278,13 @@ int main(void)
     run_cycle(&b); run_cycle(&b);
 
     /* Timeout/error retries are bounded; reads continue and the periodic refresh retries later. */
-    sheng_battmgr_init(&b); sheng_battmgr_keyboard(&b, 1);
+    sheng_battmgr_init(&b); sheng_battmgr_refresh(&b, 1); run_cycle(&b); sheng_battmgr_keyboard(&b, 1);
     for (unsigned i = 0; i < 3; ++i) {
         CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == 0x51);
         sheng_battmgr_timeout(&b);
     }
     CHECK(b.keyboard_tries == 3 && b.keyboard_result == -60);
-    CHECK(run_cycle(&b) == BmFields && b.keyboard_acked == -1);
+    CHECK(run_cycle(&b) == BmFields - 7 && b.keyboard_acked == -1);
     keyboard_set_result = 1;
     sheng_battmgr_refresh(&b, 0);
     CHECK(run_cycle(&b) == BmFields - 7 + 3 && b.keyboard_tries == 3 && b.keyboard_result == 1);
@@ -288,7 +292,7 @@ int main(void)
     sheng_battmgr_refresh(&b, 0); run_cycle(&b); run_cycle(&b);
     CHECK(b.keyboard_acked == 1 && b.keyboard_sets == 1);
     /* Reconnection creates a fresh queue and replays the last observed physical state. */
-    sheng_battmgr_init(&b); sheng_battmgr_keyboard(&b, 1);
+    sheng_battmgr_init(&b); sheng_battmgr_refresh(&b, 1); run_cycle(&b); sheng_battmgr_keyboard(&b, 1);
     CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == 0x51);
     answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
     run_cycle(&b); run_cycle(&b);
@@ -823,6 +827,44 @@ int main(void)
         run_cycle(&b);
         CHECK(sheng_battmgr_next(&b, request) == 0 && usb_set_count == 0);
         board[0x07] = 0;
+        board_answers = 0;
+    }
+
+    /* HyperOS 3/4 XM_PROP layout detection:
+     * 1) OS3: 0xa6=2085000, 0xa7=4421000, 0xa8=93 (fg2_soh) -> stays shift=0, pct=(2085+2085)/(4421+4421)=47%.
+     * 2) OS4: 0xa5=1 (slave_chip_ok), 0xa6=0 (slave_authentic), 0xa7=2069000 (fg2_rm), 0xa8=4421000 (fg2_fcc)
+     *    -> detects shift=1, remaps FG2 to 0xa7/0xa8 and slave_authentic to 0xa6, skips 0xa8 duplicate probe,
+     *       writes keyboard_plugin to 0xe5 (never 0xe4). */
+    {
+        board_answers = 1;
+        keyboard_set_count = 0;
+        usb[6] = 8; usb[7] = 8; board[0x07] = 8;
+        board[0x8a] = 2085000; board[0x8b] = 4421000;
+        board[0xa5] = 1; board[0xa6] = 2085000; board[0xa7] = 4421000; board[0xa8] = 93;
+        sheng_battmgr_init(&b);
+        sheng_battmgr_refresh(&b, 1);
+        run_cycle(&b);
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(b.xm_prop_shift == 0 && s.percent == 47 && b.value[BmGauge2Remaining] == 2085000 && b.value[BmGauge2Full] == 4421000);
+
+        board[0xa5] = 1; board[0xa6] = 0; board[0xa7] = 2069000; board[0xa8] = 4421000;
+        sheng_battmgr_init(&b);
+        sheng_battmgr_keyboard(&b, 1);
+        sheng_battmgr_refresh(&b, 1);
+        CHECK(run_cycle(&b) == BmFields);
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(b.xm_prop_shift == 1);
+        CHECK(b.value[BmSlaveAuthentic] == 0 && ((b.valid >> BmSlaveAuthentic) & 1u));
+        CHECK(b.value[BmGauge2Remaining] == 2069000 && b.value[BmGauge2Full] == 4421000);
+        CHECK(s.percent == 47);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == 0x51 &&
+              le32(request + 16) == SHENG_BATTMGR_KEYBOARD_PLUGIN_OS4 && le32(request + 20) == 1);
+        answer(request, reply);
+        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.keyboard_acked == 1 && keyboard_set_count == 1);
+        /* Subsequent cycle skips BmGauge2FullNext and queries 0xa6/0xa7/0xa8 directly via shift=1. */
+        sheng_battmgr_refresh(&b, 0);
+        CHECK(run_cycle(&b) == BmFields - 1);
+        board[0xa8] = 0;
         board_answers = 0;
     }
 

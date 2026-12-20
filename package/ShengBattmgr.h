@@ -30,6 +30,7 @@ extern "C" {
 #define SHENG_SMART_CHG_GLOBAL_ENABLE 0x11u
 #define SHENG_SMART_CHG_GLOBAL_DISABLE 0x10u
 #define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4u
+#define SHENG_BATTMGR_KEYBOARD_PLUGIN_OS4 0xe5u
 #define SHENG_BATTMGR_REQUEST_BYTES 24u
 #define SHENG_BATTMGR_ENABLE_BYTES 28u
 #define SHENG_BATTMGR_CHARGE_LIMIT_MIN 60u
@@ -49,7 +50,7 @@ enum {
      * thermal level, the charge current the charger runs, the board's view of the adapter (type, watts, PD authenticated), battery
      * authentication of both cells, input suspended, battery health and state of health */
     BmUsbAdapter, BmUsbLimit, BmUsbMax, BmChargeType, BmThermalLevel, BmChargeCurrent, BmRealType, BmPowerMax, BmPdVerified,
-    BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmSmartChg, BmHealth, BmSoh, BmFields
+    BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmSmartChg, BmHealth, BmSoh, BmGauge2FullNext, BmFields
 };
 
 typedef struct {
@@ -69,6 +70,7 @@ typedef struct {
     int32_t limit_result;
     int8_t keyboard_wanted, keyboard_acked, keyboard_in_flight; /* -1 unknown/none, 0 detached, 1 attached */
     uint8_t keyboard_tries;
+    uint8_t xm_prop_shift;            /* 0 HyperOS 3 (0xa5..), 1 HyperOS 4 (+1 shift from 0xa5: slave_chip_ok inserted) */
     uint32_t keyboard_sets;
     int32_t keyboard_result;
     /* Opt-in hardware bypass charge limit (0 disabled/default, 60..95 %) via OP_BOARD_SET 0x70 (XM_PROP_SMART_CHG). */

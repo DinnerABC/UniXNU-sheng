@@ -45,6 +45,8 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmSmartChg] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_SMART_CHG, 0},
     [BmHealth] = {SHENG_BATTMGR_OP_BATTERY_GET, 1, 1},
     [BmSoh] = {SHENG_BATTMGR_OP_BATTERY_GET, 5, 1},
+    /* HyperOS 4 inserts slave_chip_ok at 0xa5, shifting slave_authentic/fg2_rm/fg2_fcc/keyboard_plugin/pps_ptf by +1. */
+    [BmGauge2FullNext] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa8, 0},
 };
 #define NO_CYCLE 0xff
 
@@ -137,9 +139,22 @@ uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES])
     return SHENG_BATTMGR_ENABLE_BYTES;
 }
 
+static uint32_t field_property(const ShengBattmgr *b, unsigned field)
+{
+    uint32_t prop = kFields[field].property;
+    if (b->xm_prop_shift && (field == BmSlaveAuthentic || field == BmGauge2Remaining || field == BmGauge2Full))
+        return prop + b->xm_prop_shift;
+    return prop;
+}
+static uint32_t keyboard_property(const ShengBattmgr *b)
+{
+    return SHENG_BATTMGR_KEYBOARD_PLUGIN + b->xm_prop_shift;
+}
 static void skip_to_wanted(ShengBattmgr *b)
 {
-    while (b->cursor < BmFields && kFields[b->cursor].slow && !b->slow_due) b->cursor++;
+    while (b->cursor < BmFields &&
+           ((kFields[b->cursor].slow && !b->slow_due) || (b->cursor == BmGauge2FullNext && b->xm_prop_shift)))
+        b->cursor++;
 }
 
 static void advance(ShengBattmgr *b)
@@ -162,10 +177,10 @@ void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
 uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_BYTES])
 {
     if (b->in_flight || b->limit_in_flight || b->keyboard_in_flight >= 0 || b->suspend_in_flight >= 0) return 0;
-    if (b->keyboard_wanted >= 0 && b->keyboard_wanted != b->keyboard_acked && b->keyboard_tries < 3) {
+    if (b->cycles_done > 0 && b->keyboard_wanted >= 0 && b->keyboard_wanted != b->keyboard_acked && b->keyboard_tries < 3) {
         header(out, SHENG_BATTMGR_OP_BOARD_SET);
         put32(out + 12, 0);
-        put32(out + 16, SHENG_BATTMGR_KEYBOARD_PLUGIN);
+        put32(out + 16, keyboard_property(b));
         put32(out + 20, (uint32_t)b->keyboard_wanted);
         b->keyboard_in_flight = b->keyboard_wanted;
         b->keyboard_acked = -1;  /* after a timeout the firmware may still have applied this write */
@@ -199,7 +214,7 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
     if (b->cursor == NO_CYCLE || b->cursor >= BmFields) return 0;
     header(out, kFields[b->cursor].opcode);
     put32(out + 12, 0);
-    put32(out + 16, kFields[b->cursor].property);
+    put32(out + 16, field_property(b, b->cursor));
     put32(out + 20, 0);
     b->in_flight = 1;
     return SHENG_BATTMGR_REQUEST_BYTES;
@@ -356,12 +371,34 @@ static void check_charge_limit(ShengBattmgr *b)
     }
 }
 
+/* Detect HyperOS 4 XM_PROP layout shift (+1 from 0xa5 onward): 0xa6 reads slave_authentic (0/1),
+ * 0xa7 reads fg2_rm (> 120), 0xa8 reads fg2_fcc (> 120). On HyperOS 3, 0xa8 is fg2_soh (0..120). */
+static void detect_xm_prop_shift(ShengBattmgr *b)
+{
+    if (b->xm_prop_shift) return;
+    if (!((b->valid >> BmGauge2Remaining) & 1u) ||
+        !((b->valid >> BmGauge2Full) & 1u) ||
+        !((b->valid >> BmGauge2FullNext) & 1u))
+        return;
+    const uint32_t v_a6 = (uint32_t)b->value[BmGauge2Remaining];
+    const uint32_t v_a7 = (uint32_t)b->value[BmGauge2Full];
+    const uint32_t v_a8 = (uint32_t)b->value[BmGauge2FullNext];
+    if (v_a6 <= 1u && v_a7 > 120u && v_a8 > 120u) {
+        b->xm_prop_shift = 1;
+        b->value[BmSlaveAuthentic] = (int32_t)v_a6;
+        b->value[BmGauge2Remaining] = (int32_t)v_a7;
+        b->value[BmGauge2Full] = (int32_t)v_a8;
+        b->valid |= UINT64_C(1) << BmSlaveAuthentic;
+    }
+}
+
 /* Ends the cycle when the cursor ran past the last field; starts the remembered one. Returns 1 when a cycle ended. */
 static int finish(ShengBattmgr *b)
 {
     if (b->cursor == NO_CYCLE || b->cursor < BmFields) return 0;
     b->cursor = NO_CYCLE;
     b->cycles_done++;
+    detect_xm_prop_shift(b);
     check_limit(b);
     check_charge_limit(b);
     if (b->refresh_wanted) {
@@ -416,7 +453,7 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
     if (opcode == SHENG_BATTMGR_OP_BOARD_SET) {
         if (length < 24) {b->ignored++; return BmIgnored;}
         const uint32_t prop = le32(data + 12);
-        if (prop == SHENG_BATTMGR_KEYBOARD_PLUGIN) {
+        if (prop == keyboard_property(b)) {
             if (b->keyboard_in_flight < 0) {b->ignored++; return BmIgnored;}
             b->keyboard_result = (int32_t)le32(data + 20);
             if (!b->keyboard_result) {
@@ -481,7 +518,7 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
     }
     if (b->cursor == NO_CYCLE || b->cursor >= BmFields || !b->in_flight || length < 24) {b->ignored++; return BmIgnored;}
     const uint32_t property = le32(data + 12), value = le32(data + 16), result = le32(data + 20);
-    if (opcode != kFields[b->cursor].opcode || property != kFields[b->cursor].property) {b->ignored++; return BmIgnored;}
+    if (opcode != kFields[b->cursor].opcode || property != field_property(b, b->cursor)) {b->ignored++; return BmIgnored;}
     b->responses++;
     if (result) {
         b->errors++;
