@@ -69,29 +69,47 @@ static int mapType(uint32_t type, void **out) {
     *out = (void *)(uintptr_t)address;
     return 0;
 }
+static int gConnecting, gInitialized;
+static void notifyDeviceTiming(void) {
+    if (!gHost || !gInitialized) return;
+    const AudioObjectPropertyAddress changed[5] = {
+        {kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain},
+        {kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain},
+        {kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain},
+        {kAudioDevicePropertyLatency, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain},
+        {kAudioDevicePropertyZeroTimeStampPeriod, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+    };
+    gHost->PropertiesChanged(gHost, kDevice, 5, changed);
+}
 static int connectService(void) {
     if (gControl) {
         __atomic_store_n(&gControl->effects_mode, 0, __ATOMIC_RELEASE);
         syncMutedState();
         return 0;
     }
+    if (gConnecting) return -1;
+    gConnecting = 1;
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(SHENG_AUDIO_CLASS));
-    if (!service) return -1;
+    if (!service) {gConnecting = 0; return -1;}
     kern_return_t kr = IOServiceOpen(service, mach_task_self(), 0, &gConnect);
     IOObjectRelease(service);
-    if (kr != KERN_SUCCESS) return -1;
+    if (kr != KERN_SUCCESS) {gConnecting = 0; return -1;}
     void *control = NULL, *out = NULL, *in = NULL;
     if (mapType(ShengAudioMemoryControl, &control) || mapType(ShengAudioMemoryOutput, &out) || mapType(ShengAudioMemoryInput, &in)) {
-        IOServiceClose(gConnect); gConnect = 0; return -1;
+        IOServiceClose(gConnect); gConnect = 0; gConnecting = 0; return -1;
     }
     ShengAudioControl *c = control;
-    if (c->magic != SHENG_AUDIO_MAGIC || c->version != SHENG_AUDIO_VERSION) {IOServiceClose(gConnect); gConnect = 0; return -1;}
+    if (c->magic != SHENG_AUDIO_MAGIC || c->version != SHENG_AUDIO_VERSION) {
+        IOServiceClose(gConnect); gConnect = 0; gConnecting = 0; return -1;
+    }
     gOut = out; gIn = in; gControl = c;
     gZeroPeriod = c->zero_period_frames ? c->zero_period_frames : SHENG_AUDIO_RING_FRAMES;
     __atomic_store_n(&c->effects_mode, 0, __ATOMIC_RELEASE);
     syncMutedState();
     gHostTicksPerFrame = (Float64)c->ticks_per_frame_q32 / 4294967296.0;
     setHostClock();
+    gConnecting = 0;
+    notifyDeviceTiming();
     return 0;
 }
 static kern_return_t call(uint32_t selector) {return gConnect ? IOConnectCallScalarMethod(gConnect, selector, NULL, 0, NULL, NULL) : KERN_FAILURE;}
@@ -223,6 +241,7 @@ static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
         diag->loads += 1;
         diag->volume_milli = (UInt32)(gVolume * 1000.0f);
     }
+    gInitialized = 1;
     return 0;
 }
 static OSStatus CreateDevice(AudioServerPlugInDriverRef d, CFDictionaryRef desc, const AudioServerPlugInClientInfo *c, AudioObjectID *o) {(void)d; (void)desc; (void)c; (void)o; return kAudioHardwareUnsupportedOperationError;}
@@ -433,15 +452,19 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioDevicePropertyDeviceCanBeDefaultDevice: REPLY(UInt32, 1);
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: REPLY(UInt32, 1);
         case kAudioDevicePropertyLatency:
+            if (!gControl) (void)connectService();
             REPLY(UInt32, a->mScope == kAudioObjectPropertyScopeInput ? inputLatencyFrames() : outputLatencyFrames());
         // SafetyOffset is the ring-buffer lead/lag margin the audio server needs around the shared timeline; input and output
         // scopes are reported separately so DAWs do not double-count output ring lead as both latency and safety offset.
         case kAudioDevicePropertySafetyOffset:
+            if (!gControl) (void)connectService();
             REPLY(UInt32, a->mScope == kAudioObjectPropertyScopeInput ? inputSafetyOffsetFrames() : outputSafetyOffsetFrames());
         case kAudioDevicePropertyNominalSampleRate: REPLY(Float64, kRate);
         case kAudioDevicePropertyAvailableNominalSampleRates: REPLY(AudioValueRange, ((AudioValueRange){kRate, kRate}));
         case kAudioDevicePropertyIsHidden: REPLY(UInt32, 0);
-        case kAudioDevicePropertyZeroTimeStampPeriod: REPLY(UInt32, gZeroPeriod);
+        case kAudioDevicePropertyZeroTimeStampPeriod:
+            if (!gControl) (void)connectService();
+            REPLY(UInt32, gZeroPeriod);
         case kAudioDevicePropertyClockIsStable: REPLY(UInt32, 1);
         // Raw: the zero time stamps are exact (one host clock), so smoothing only delays the audio server's view of them.
         case kAudioDevicePropertyClockAlgorithm: REPLY(UInt32, kAudioDeviceClockAlgorithmRaw);
