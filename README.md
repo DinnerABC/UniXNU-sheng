@@ -5,6 +5,20 @@ This board inherits from [UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU
 and builds macOS 27.3 (`--os macos`), iPadOS 27 (`--os 27`), iPadOS 26 (`--os 26`),
 and iPadOS 17 (`--os 17`) from one branch.
 
+## DinnerABC downstream
+
+Track the official default branch on main. Use this branch together with
+[DinnerABC/UniXNU](https://github.com/DinnerABC/UniXNU/tree/personal/sheng-macos)
+and the pinned [ShengUfs](https://github.com/DinnerABC/ShengUfs/tree/personal/sheng-macos).
+Keep the installed root partition, capacity, owner policies, identity and Data seed in local configuration.
+Never initialize Data when updating an existing installation.
+
+- The personal speaker curve uses −51 dB at the first step, −31 dB at half volume and unity at maximum.
+- Supply the original device inputs through `SHENG_STOCK_AUDIO_MANIFEST` locally. No private calibration files are provided here.
+- The optional playback and microphone profile uses `audio-period-ms=10`, `audio-inflight=4`, `audio-lead-ms=300` and `audio-in-lead-ms=40`. Pass each once via `--kernel-arg`. Check total command length before packaging.
+- Set `SHENG_BLC2=1` for the personal KTZ8866 curve. Upstream brightness stays available without the flag.
+- The separate `personal/focus-pen` and `personal/fingerprint` branches preserve earlier development snapshots. Port their changes separately before use with this revision.
+
 ## Page Size and GPU Defaults
 
 - **16 KiB CPU + 4 KiB GPU hybrid (default)**: `configs/sheng_macos_defconfig` and
@@ -70,12 +84,12 @@ Forking and running `.github/workflows/package.yml` works **with zero required s
 - `unique_chip_id` (optional input / `UNIXNU_UNIQUE_CHIP_ID` secret): defaults to public `00000001` in both CI and `scripts/package.sh`. On macOS 27.3, `aks-data-identity=2` generates and persists a unique per-device AKS identity in `/private/var/.unixnu-aks-identity-v1` on first boot. Set the input or secret to give a device its own Wi-Fi/Bluetooth MAC and platform seed.
 - `data_size_gib` (optional input): overrides `[payload.runtime] data_gib` (default `210` GiB on macOS 27.3, `215` GiB on iPadOS 27) when creating a new installation Data seed. If a cached seed already exists for the same seed/OS/page-size key, CI preserves it instead of overwriting existing data.
 - `init_data` (default `true`): creates a new installation Data seed automatically when no cached seed exists, and preserves the cached seed on subsequent runs.
-- `header_version = 4` with `embed_ramdisk_in_kernel = true`: produces HyperOS 3 ABL-compatible Android boot header v4 images (`boot-8gb.img`, `boot-12gb.img`, `boot-16gb.img`).
+- This branch selects `header_version = 0` and `embed_ramdisk_in_kernel = false` for the installed device.
 
 Run `scripts/package.sh` locally from this repository:
 
 ```sh
-# macOS 27.3 (default 16K/4K hybrid + NativeMetal + v4 header)
+# macOS 27.3 (default 16K/4K hybrid + NativeMetal + v0 header)
 scripts/package.sh --os macos --uefi ../uefi-sheng
 
 # iPadOS 27 (default 16K/4K hybrid + NativeMetal + pure-kernel NativeIOA2Audio)
@@ -113,7 +127,7 @@ Outputs are written under `<UniXNU>/out/sheng/<os_profile>/<config>/`:
    - `boot-8gb.img` (8 GiB RAM)
    - `boot-12gb.img` (12 GiB RAM)
    - `boot-16gb.img` (16 GiB RAM)
-   All three use Android boot header v4 with the `UNXNFAT1` payload embedded directly inside the kernel image.
+   This downstream configuration uses a v0 header with a separate `UNXNFAT1` ramdisk.
 3. Reboot the tablet into fastboot mode and boot or flash the matching image:
 
 ```sh
