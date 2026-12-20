@@ -121,8 +121,8 @@ int main(void) {
     assert(!setProperty(kVolume, &a, sizeof volume, &volume) && gain() == 0);
     volume = .0625f;
     assert(!setProperty(kVolume, &a, sizeof volume, &volume));
-    assert(fabsf(toDb(atomic_load(&gVolume)) + 40.0f) < .001f);
-    assert(fabsf(gain() - powf(10.0f, -40.0f / 20.0f)) < 1e-7f);
+    assert(fabsf(toDb(atomic_load(&gVolume)) + 51.0f) < .001f);
+    assert(fabsf(gain() - powf(10.0f, -51.0f / 20.0f)) < 1e-7f);
     volume = 1;
     assert(!setProperty(kVolume, &a, sizeof volume, &volume) && gain() == 1);
     a.mSelector = kAudioLevelControlPropertyDecibelValue;
@@ -133,7 +133,7 @@ int main(void) {
     // Every ordinary key step and quarter step uses the same HAL getters,
     // setters and conversions; none opens an audio device or plays a sample.
     float previousDb = -72;
-    const float coarseDb[] = {-72,-40,-35,-30.5f,-26.5f,-22.5f,-19,-16,-13,-10.5f,-8.5f,-6.5f,-5,-3.5f,-2,-1,0};
+    const float coarseDb[] = {-72,-51,-48.5f,-46,-43.5f,-40.5f,-37.5f,-34.5f,-31,-27.5f,-24,-20,-16,-12,-8,-4,0};
     for (unsigned step = 0; step <= 64; ++step) {
         const float scalar = step / 64.0f;
         const unsigned lower = step / 4;
@@ -144,8 +144,8 @@ int main(void) {
         float db = 0;
         assert(!propertyData(kVolume, &a, 0, NULL, sizeof db, &written, &db));
         assert(fabsf(db - expectedDb) < .0001f && db >= previousDb);
-        if (step > 4) assert(db - previousDb <= 1.2501f);
-        if (step > 48) assert(db - previousDb <= 0.3751f);
+        if (step > 4) assert(db - previousDb <= 1.0001f);
+        if (step > 48) assert(fabsf(db - previousDb - 1.0f) < .0001f);
         assert(gain() >= 0.0f && gain() <= 1.0f);
         assert(step ? fabsf(gain() - powf(10, db / 20)) < 1e-6f : gain() == 0);
         a.mSelector = kAudioLevelControlPropertyConvertDecibelsToScalar;
@@ -159,7 +159,7 @@ int main(void) {
     // Spot-check key perceptual checkpoints (25%, 50%, 70%, 100%) and over-range clamp (no clipping > 1.0).
     {
         const struct { float scalar; float db; } pts[] = {
-            {0.25f, -26.5f}, {0.50f, -13.0f}, {0.70f, -6.2f}, {1.00f, 0.0f}
+            {0.25f, -43.5f}, {0.50f, -31.0f}, {0.70f, -19.2f}, {1.00f, 0.0f}
         };
         for (unsigned i = 0; i < sizeof pts / sizeof pts[0]; ++i) {
             float v = pts[i].scalar;

@@ -3,20 +3,17 @@
 #define SHENG_AUDIO_VOLUME_H
 #include <math.h>
 #include <stdint.h>
-/* Perceptual 16-step speaker volume curve for sheng without DAP Volume Leveler
- * / Media Intelligence AGC boost. The previous av4 table was concave-up in dB
- * (+2.5..+4.0 dB/step from -51 to 0 dB), leaving 50% at -31 dB (2.8% gain) and
- * 70% at -19.2 dB (11.0% gain, ~1/4 perceived loudness) while cramming 24 dB
- * into steps 10..16. Use a concave-down perceptual taper: coarse step 1 starts
- * at -40 dB (audible quiet listening), rising with non-increasing increments
- * (+5.0 down to +1.0 dB/step) through -26.5 dB (25%), -13.0 dB (50%), -6.2 dB
- * (70%, ~0.49 linear gain matching s^2 audio taper) to exact 0 dB unity at
- * 100% (never > 1.0). Sub-step-1 fine control still reaches the -72 dB floor
- * and scalar <= 0 mutes exactly. */
+/* Adapt the sheng speaker range to macOS's 16 coarse key steps after disabling
+ * DAP Volume Leveler / Media Intelligence AGC in av3. On av3 without AGC boost,
+ * steps 1..4 (-60..-54 dB) were nearly inaudible and step 5 (-51 dB) was the
+ * first normal quiet level. Start step 1 at -51 dB with 2.5 dB increments
+ * through step 4 (0.625 dB per quarter step), widening smoothly through 3.0 and
+ * 3.5 dB to 4.0 dB per coarse step up to 0 dB. Sub-step-1 fine control still
+ * reaches the -72 dB floor and zero scalar mutes exactly. */
 #define SHENG_VOLUME_MIN_DB (-72.0f)
 static const float sheng_volume_db_steps[17] = {
-    -72, -40, -35, -30.5f, -26.5f, -22.5f, -19, -16, -13,
-    -10.5f, -8.5f, -6.5f, -5, -3.5f, -2, -1, 0
+    -72, -51, -48.5f, -46, -43.5f, -40.5f, -37.5f, -34.5f, -31,
+    -27.5f, -24, -20, -16, -12, -8, -4, 0
 };
 static inline float sheng_volume_to_db(float v) {
     if(!isfinite(v)||v<=0)return SHENG_VOLUME_MIN_DB;

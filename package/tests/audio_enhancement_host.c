@@ -5,10 +5,7 @@
 #include <stdlib.h>
 #include "../../hal/ShengAudioVolume.h"
 #include "../ShengSpeakerEffects.h"
-/* Concave-down perceptual speaker curve (DAP Volume Leveler/AGC disabled):
- * step 1 starts at -40 dB and rises monotonically to 0 dB with non-increasing
- * coarse-step increments (5.0 down to 1.0 dB), giving -13 dB at 50% and -6.2 dB
- * at 70% while keeping -72 dB sub-step-1 floor and exact 0 dB unity at 100%. */
+/* Personal 16-step curve with a -51 dB first step and a -31 dB midpoint. */
 static double response(unsigned mode,double hz,int side) {
     ShengSpeakerEffects s={0};double sum=0;
     for(unsigned p=0;p<200;p++) {
@@ -29,19 +26,19 @@ int main(void) {
         assert(g>=0.0f&&g<=1.0f);
     }
     assert(fabsf(sheng_volume_to_db(0.0f)+72.0f)<.0001f);
-    assert(fabsf(sheng_volume_to_db(.0625f)+40.0f)<.001f);
-    assert(fabsf(sheng_volume_to_db(.25f)+26.5f)<.001f);
-    assert(fabsf(sheng_volume_to_db(.50f)+13.0f)<.001f);
-    assert(fabsf(sheng_volume_to_db(.70f)+6.2f)<.001f);
-    assert(fabsf(sheng_volume_to_scalar(-6.2f)-.70f)<.00001f);
+    assert(fabsf(sheng_volume_to_db(.0625f)+51.0f)<.001f);
+    assert(fabsf(sheng_volume_to_db(.25f)+43.5f)<.001f);
+    assert(fabsf(sheng_volume_to_db(.50f)+31.0f)<.001f);
+    assert(fabsf(sheng_volume_to_db(.70f)+19.2f)<.001f);
+    assert(fabsf(sheng_volume_to_scalar(-19.2f)-.70f)<.00001f);
     assert(fabsf(sheng_volume_to_db(1.0f))<.0001f);
     assert(sheng_volume_to_db(-0.5f)==-72.0f&&sheng_volume_to_db(1.5f)==0.0f);
     assert(sheng_volume_to_scalar(-80.0f)==0.0f&&sheng_volume_to_scalar(6.0f)==1.0f);
-    const float expected[]={-72,-40,-35,-30.5f,-26.5f,-22.5f,-19,-16,-13,-10.5f,-8.5f,-6.5f,-5,-3.5f,-2,-1,0};
+    const float expected[]={-72,-51,-48.5f,-46,-43.5f,-40.5f,-37.5f,-34.5f,-31,-27.5f,-24,-20,-16,-12,-8,-4,0};
     for (unsigned i=1;i<=16;++i) {
         assert(fabsf(sheng_volume_to_db(i/16.0f)-expected[i])<.0001f);
-        if(i>1) assert(expected[i]-expected[i-1]<=5.0001f);
-        if(i>2) assert((expected[i]-expected[i-1])<=(expected[i-1]-expected[i-2])+.0001f);
+        if(i>1) assert(expected[i]-expected[i-1]<=4.0001f);
+        if(i>2) assert((expected[i]-expected[i-1])>=(expected[i-1]-expected[i-2])-.0001f);
     }
     assert(sheng_volume_to_db(NAN)==-72&&sheng_volume_to_scalar(NAN)==0);
     assert(sheng_audio_quantize(NAN,0,1)==0&&sheng_audio_quantize(100,0,1)==32767);
