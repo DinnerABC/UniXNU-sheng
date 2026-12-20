@@ -1131,7 +1131,6 @@ static void touchThread(void *, wait_result_t) {
                         lastPen = mach_absolute_time();
                         touch_doze_contact(&doze, lastPen);
                         touchTickleUserActivity();
-                        dozeAsked = false;
                         uint32_t blePressure = 0, bleButtons = 0;
                         uint64_t bleTime = 0;
                         const bool kernelBle = &native_hid_pen_ble_sample &&
