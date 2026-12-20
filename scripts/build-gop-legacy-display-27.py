@@ -1064,6 +1064,7 @@ if USE_UPSTREAM_QCOM_DEVAUTH:
 sources += [KITS / name for name in ('WifiAwdl.cpp', 'WifiAwdl.h', 'WifiAwdlCore.h', 'WifiAwdlIoucRing.h', 'WifiLogExport.h')]
 if not MACOS:
     sources += [KITS / 'LegacyDisplaySupport27.c']
+sources += [KITS / 'ShengPenPower.h', KITS / 'TouchPen.h']
 if MACOS:
     if not USE_UPSTREAM_QCOM_DEVAUTH:
         sources += [KITS / name for name in ('ShengDevauthProbe.cpp', 'QcomScm.h', 'QcomTeeMsg.c', 'QcomTeeMsg.h', 'ShengRpmb.c', 'ShengRpmb.h',
