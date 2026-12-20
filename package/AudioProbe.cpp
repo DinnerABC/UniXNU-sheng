@@ -93,12 +93,11 @@ constexpr uint32_t kIntentSize = GPR_MAX_PACKET, kIntentCount = 20, kRing = 16, 
 constexpr uint32_t kPort = 0x2001;                   // our GPR port; every answer comes back to it
 constexpr uint32_t kRate = SHENG_AUDIO_RATE, kChannels = SHENG_AUDIO_OUT_CHANNELS, kMaxPeriodFrames = SHENG_AUDIO_PERIOD_FRAMES;
 constexpr uint32_t kMaxPeriodBytes = kMaxPeriodFrames * kChannels * 2, kSlots = 8, kBufferBytes = 64 * 1024, kRingFrames = SHENG_AUDIO_RING_FRAMES;
-// Default period/in-flight/lead parameters. On macOS, timebase-hz=24000000 + timebase-user=1 keeps CoreAudio's host clock
-// locked to 24 MHz without the 19.2 MHz drift that forced iOS's 300 ms cushion, so 1 ms periods (2 in-flight) with fixed
-// 6 ms output / 5 ms input safety offsets achieve low latency while remaining overrideable via boot-args
-// (audio-period-ms / audio-inflight / audio-lead-ms / audio-in-lead-ms).
+// Personal macOS DAP and microphone profile. The DSP consumed playback
+// about 36 ms ahead on this board. Keep the paired offsets in the driver
+// so the installed boot menu needs no extra arguments. Overrides still work.
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-constexpr uint32_t kDefaultPeriodMs = 1, kDefaultInFlight = 2, kDefaultLeadMs = 6, kDefaultInLeadMs = 5;
+constexpr uint32_t kDefaultPeriodMs = 10, kDefaultInFlight = 4, kDefaultLeadMs = 300, kDefaultInLeadMs = 40;
 #else
 constexpr uint32_t kDefaultPeriodMs = 10, kDefaultInFlight = 4, kDefaultLeadMs = 300, kDefaultInLeadMs = 20;
 #endif
@@ -2114,7 +2113,7 @@ extern "C" void sheng_audio_probe(void) {
     if (!gAudio.lock || !gAudio.ringLock || !gAudio.ring || !gAudio.ampRuntime) {fail(2); return;}
     thread_t thread;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    // Run above BASEPRI_VM (91) so 1 ms ADSP period servicing is not starved by VM compression,
+    // Run above BASEPRI_VM (91) so ADSP period servicing is not starved by VM compression,
     // while staying below MAXPRI_KERNEL (95) watchdogs and coreaudiod's RT priority (97).
     if (kernel_thread_start_priority(audioThread, nullptr, BASEPRI_PREEMPT_HIGH, &thread) != KERN_SUCCESS) {fail(3); return;}
 #else

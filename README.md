@@ -15,7 +15,7 @@ Never initialize Data when updating an existing installation.
 
 - The personal speaker curve uses −51 dB at the first step, −31 dB at half volume and unity at maximum.
 - Supply the original device inputs through `SHENG_STOCK_AUDIO_MANIFEST` locally. No private calibration files are provided here.
-- The optional playback and microphone profile uses `audio-period-ms=10`, `audio-inflight=4`, `audio-lead-ms=300` and `audio-in-lead-ms=40`. Pass each once via `--kernel-arg`. Check total command length before packaging.
+- Maintain the speaker curve, stock DAP calibration, microphone path and timing together. The macOS driver defaults to 10 ms periods, four in-flight buffers, 300 ms playback safety and 40 ms capture safety. This trades latency for reliable writes. Reserve audio-period-ms, audio-inflight, audio-lead-ms and audio-in-lead-ms for explicit overrides.
 - Set `SHENG_BLC2=1` for the personal KTZ8866 curve. The slider stays lit at zero while lid and display power events can still blank the panel. Upstream brightness stays available without the flag.
 - Focus Pen is enabled with touch-pen=1 on macOS. The companion HID services use the pinned DinnerABC driver. The fingerprint development snapshot remains separate.
 
