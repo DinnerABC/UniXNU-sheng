@@ -16,8 +16,8 @@ Never initialize Data when updating an existing installation.
 - The personal speaker curve uses −51 dB at the first step, −31 dB at half volume and unity at maximum.
 - Supply the original device inputs through `SHENG_STOCK_AUDIO_MANIFEST` locally. No private calibration files are provided here.
 - The optional playback and microphone profile uses `audio-period-ms=10`, `audio-inflight=4`, `audio-lead-ms=300` and `audio-in-lead-ms=40`. Pass each once via `--kernel-arg`. Check total command length before packaging.
-- Set `SHENG_BLC2=1` for the personal KTZ8866 curve. Upstream brightness stays available without the flag.
-- The separate `personal/focus-pen` and `personal/fingerprint` branches preserve earlier development snapshots. Port their changes separately before use with this revision.
+- Set `SHENG_BLC2=1` for the personal KTZ8866 curve. The slider stays lit at zero while lid and display power events can still blank the panel. Upstream brightness stays available without the flag.
+- Focus Pen is enabled with touch-pen=1 on macOS. The companion HID services use the pinned DinnerABC driver. The fingerprint development snapshot remains separate.
 
 ## Page Size and GPU Defaults
 

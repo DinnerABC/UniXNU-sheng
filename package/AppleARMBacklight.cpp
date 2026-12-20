@@ -670,8 +670,10 @@ public:
     // Signed 16.16 nits. macOS inverts the KTZ8866 exponential curve so physical luminance tracks requested nits; iPadOS keeps its proportional mapping.
     static uint32_t levelForNits(int32_t fixed) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        // Explicit off, sleep and lid closure bypass the minimum visible slider level.
+#if !defined(SHENG_BLC2)
         if (fixed <= 0) return 0;
+#endif
+        // In BLC2 the slider never blanks the panel. setLevel handles display power.
         if (fixed <= kMacMarketingTable[0]) return kMinLevel;
         if (fixed >= (int32_t)(kMaxNits << 16)) return kMaxLevel;
         const uint64_t targetMilli = ((uint64_t)(uint32_t)fixed * 1000 + (1ULL << 15)) >> 16;
@@ -704,6 +706,9 @@ public:
             OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
             const int32_t requested = (int32_t)brightness->unsigned32BitValue();
             goal = requested < 0 ? 0 : (uint32_t)requested > kMaxLevel ? kMaxLevel : (uint32_t)requested;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX && defined(SHENG_BLC2)
+            if (goal < kMinLevel) goal = kMinLevel;
+#endif
             milliseconds = fadePeriod ? ((uint64_t)fadePeriod->unsigned32BitValue() * 1000) >> 16 : 0;
             if (milliseconds > 5000) milliseconds = 5000;
             if (&sheng_als_notify_manual && goal > 0) {

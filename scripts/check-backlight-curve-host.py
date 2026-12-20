@@ -45,7 +45,7 @@ int main() {
 #ifdef SHENG_BLC2
     check(kMinNits == 15 && kMidNits == 140 && kMaxNits == 500, "personal anchors");
     check(sizeof(kMacMarketingTable) == 3 * sizeof(int32_t), "three slider anchors");
-    check(levelForNits(0) == 0 && levelForNits(kMacMarketingTable[0]) == 892, "off and floor");
+    check(levelForNits(0) == 892 && levelForNits(kMacMarketingTable[0]) == 892, "visible slider floor");
     check(levelForNits(kMacMarketingTable[1]) == 1627 && levelForNits(kMacMarketingTable[2]) == 2047, "middle and peak");
     check(sheng_backlight_lpm_scale(892, SHENG_PM_LOW_POWER) == 892, "power saver floor");
     check(lid_backlight_level(892, true) == 0, "lid blanks");
