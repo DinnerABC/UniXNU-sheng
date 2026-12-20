@@ -64,6 +64,11 @@ constexpr uint8_t kAddress = 0x11, kBrtLsb = SHENG_KTZ8866_REG_BRT_LSB, kBrtMsb 
                   kBlEn = SHENG_KTZ8866_REG_BL_EN, kBlEnBit = SHENG_KTZ8866_BL_EN_BIT;
 // The range CoreBrightness works in. The top level stands for kMaxNits: the panel's luminance has not been measured, so these set the slider's
 // scale, not an absolute brightness. kMidNits is CoreBrightness's own default.
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX && defined(SHENG_BLC2)
+// Local KTZ8866 calibration. The three anchors are CoreBrightness units.
+constexpr uint32_t kMinNits = 15, kMinMilliNits = 15000, kMinLevel = 892;
+constexpr uint32_t kMidNits = 140, kMaxNits = 500, kMaxLevel = 2047;
+#else
 // Match SharkyWoA Adreno740-KMD g_PctToDbv[101] (linear DBV 100..2047 over KTZ8866 hardware exponential mode
 // BLED_MAP=0, 1.003040572^code): 0% slider stays dim-readable at DBV 100 (~1.355 nits) instead of turning BL_EN off.
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -73,12 +78,18 @@ constexpr uint32_t kMidNits = 114, kMaxNits = 500, kMaxLevel = 2047;
 constexpr uint32_t kMinNits = 2;
 constexpr uint32_t kMidNits = 140, kMaxNits = 500, kMaxLevel = 2047;
 #endif
+#endif
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #ifdef __APPLE__
 #define SHENG_BL_RO_CONST __attribute__((section("__DATA_CONST,__const")))
 #else
 #define SHENG_BL_RO_CONST
 #endif
+#ifdef SHENG_BLC2
+static const int32_t kMacMarketingTable[] SHENG_BL_RO_CONST = {
+    kMinNits << 16, kMidNits << 16, kMaxNits << 16
+};
+#else
 // 17-entry marketing table aligned 1:1 with SharkyWoA g_PctToDbv[101] (linear DBV 100..2047, signed 16.16 nits):
 // 0 bars (0.0%) = DBV 100 (1.355 nits, dim-readable, never off), 8 bars (50.0%) = DBV 1074 (26.07 nits),
 // 12 bars (75.0%) = DBV 1560 (113.99 nits), 16 bars (100.0%) = DBV 2047 (500.00 nits).
@@ -89,6 +100,7 @@ static const int32_t kMacMarketingTable[17] SHENG_BL_RO_CONST = {
     0x0071fcee, 0x00a516c9, 0x00ef18d5, 0x01593ba6,  // DBV 1560, 1682, 1804, 1925
     (int32_t)(kMaxNits << 16),                       // DBV 2047 (500 nits)
 };
+#endif
 #endif
 constexpr uint32_t kStepMs = 16, kPollMs = 1, kStepDeadlineMs = 25, kAttachMs = 250, kAttachTries = 240;
 
@@ -476,8 +488,12 @@ class ShengBacklight : public IOService {
             setProperty("backlight-marketing-table", marketing);
             marketing->release();
         }
+#ifdef SHENG_BLC2
+        if (OSData *value = OSData::withBytes(&kMacMarketingTable[2], sizeof kMacMarketingTable[2])) {
+#else
         // LmaxProduct is read as 4 bytes of 16.16. LmidProduct and LminProduct take a number as it is; as data they would be read as a float.
         if (OSData *value = OSData::withBytes(&kMacMarketingTable[16], sizeof kMacMarketingTable[16])) {
+#endif
             setProperty("LmaxProduct", value);
             value->release();
         }
@@ -503,7 +519,7 @@ class ShengBacklight : public IOService {
         OSDictionary *calibration = OSDictionary::withCapacity(6);
         if (!calibration) return;
         const struct {const char *key; uint32_t nits;} fields[] = {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX && !defined(SHENG_BLC2)
             {"lMinProduct", (uint32_t)kMacMarketingTable[0]}, {"lMidProduct", (uint32_t)kMacMarketingTable[12]},
             {"lMaxProduct", (uint32_t)kMacMarketingTable[16]}, {"lMinPanel", (uint32_t)kMacMarketingTable[0]},
             {"lMidPanel", (uint32_t)kMacMarketingTable[12]}, {"lMaxPanel", (uint32_t)kMacMarketingTable[16]}
@@ -654,8 +670,7 @@ public:
     // Signed 16.16 nits. macOS inverts the KTZ8866 exponential curve so physical luminance tracks requested nits; iPadOS keeps its proportional mapping.
     static uint32_t levelForNits(int32_t fixed) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        // Display-off / sleep / lid-closed still send 0 (via lid_backlight_dark). Any positive request maps onto
-        // [kMinLevel..kMaxLevel] (DBV 100..2047) so slider bar 0 (kMacMarketingTable[0] = 1.355 nits) stays dim-readable.
+        // Explicit off, sleep and lid closure bypass the minimum visible slider level.
         if (fixed <= 0) return 0;
         if (fixed <= kMacMarketingTable[0]) return kMinLevel;
         if (fixed >= (int32_t)(kMaxNits << 16)) return kMaxLevel;

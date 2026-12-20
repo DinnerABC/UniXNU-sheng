@@ -21,7 +21,7 @@ def function(name):
     return source[start:end]
 
 
-const_start = source.index('#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\nconstexpr uint32_t kMinNits')
+const_start = source.index('#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX && defined(SHENG_BLC2)')
 const_end = source.index('\nconstexpr uint32_t kStepMs', const_start)
 constants = source[const_start:const_end]
 
@@ -42,6 +42,19 @@ static void check(bool ok, const char *message) {
 }
 int main() {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#ifdef SHENG_BLC2
+    check(kMinNits == 15 && kMidNits == 140 && kMaxNits == 500, "personal anchors");
+    check(sizeof(kMacMarketingTable) == 3 * sizeof(int32_t), "three slider anchors");
+    check(levelForNits(0) == 0 && levelForNits(kMacMarketingTable[0]) == 892, "off and floor");
+    check(levelForNits(kMacMarketingTable[1]) == 1627 && levelForNits(kMacMarketingTable[2]) == 2047, "middle and peak");
+    check(sheng_backlight_lpm_scale(892, SHENG_PM_LOW_POWER) == 892, "power saver floor");
+    check(lid_backlight_level(892, true) == 0, "lid blanks");
+    for (uint32_t level = 892; level <= 2047; ++level) {
+        uint32_t milli = milliNitsForLevel(level);
+        int32_t fixed = (int32_t)(((uint64_t)milli << 16) / 1000);
+        check(abs((int)levelForNits(fixed) - (int)level) <= 1, "personal roundtrip");
+    }
+#else
     check(kMinNits == 1 && kMinMilliNits == 1355 && kMidNits == 114 && kMaxNits == 500 && kMinLevel == 100 && kMaxLevel == 2047,
           "macOS 17-step SharkyWoA-aligned curve endpoints");
     // 17-entry marketing table aligned 1:1 with SharkyWoA g_PctToDbv[101] (linear DBV 100..2047).
@@ -142,6 +155,7 @@ int main() {
           milliNitsForLevel(2047) == 500000, "exact 100 + blc2 5-point millinits");
     const int nits[] = {0, 2, 15, 39, 100, 140, 265, 500};
     for (int value : nits) printf("%d nits -> level %u\n", value, levelForNits(value << 16));
+#endif
 #else
     check(kMinNits == 2 && kMidNits == 140 && kMaxNits == 500 && kMaxLevel == 2047,
           "preserved iPadOS curve endpoints");
@@ -170,7 +184,7 @@ for marker in ('kIOMessageSystemWillNotSleep', 'sheng_backlight_lpm_scale', 'she
 with tempfile.TemporaryDirectory() as tmp:
     test = Path(tmp) / 'backlight-curve-host.cpp'
     test.write_text(program)
-    for name, flags in [('macos', ['-DXNU_TARGET_OS_OSX=1']), ('ipados', ['-DXNU_TARGET_OS_OSX=0']), ('unset', [])]:
+    for name, flags in [('blc2', ['-DXNU_TARGET_OS_OSX=1', '-DSHENG_BLC2=1']), ('macos', ['-DXNU_TARGET_OS_OSX=1']), ('ipados', ['-DXNU_TARGET_OS_OSX=0']), ('unset', [])]:
         exe = Path(tmp) / ('backlight-curve-' + name)
         subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
                         '-fsanitize=address,undefined', '-I', str(PACKAGE), *flags, str(test), '-o', str(exe)], check=True)

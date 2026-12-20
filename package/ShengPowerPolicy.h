@@ -55,7 +55,11 @@ SHENG_PM_ENUM {
     // KTZ8866 exponential mode: 1.003040572^(-54) ~= 0.8487 (~85% physical nits).
     // Floor matches SharkyWoA Adreno740-KMD g_PctToDbv[0] = 100 (dim-readable, never off).
     SHENG_BL_LPM_EXP_STEP    = 54u,
+#ifdef SHENG_BLC2
+    SHENG_BL_MACOS_MIN_LEVEL = 892u,
+#else
     SHENG_BL_MACOS_MIN_LEVEL = 100u,
+#endif
 };
 
 #undef SHENG_PM_ENUM
