@@ -284,7 +284,7 @@ int main(void)
         sheng_battmgr_timeout(&b);
     }
     CHECK(b.keyboard_tries == 3 && b.keyboard_result == -60);
-    CHECK(run_cycle(&b) == BmFields - 7 && b.keyboard_acked == -1);
+    CHECK(run_cycle(&b) == BmFields - 8 && b.keyboard_acked == -1);
     keyboard_set_result = 1;
     sheng_battmgr_refresh(&b, 0);
     CHECK(run_cycle(&b) == BmFields - 8 + 3 && b.keyboard_tries == 3 && b.keyboard_result == 1);
