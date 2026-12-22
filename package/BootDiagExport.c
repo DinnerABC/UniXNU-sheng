@@ -397,9 +397,10 @@ extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
+extern volatile int32_t native_charge_thermal_stats[16] __attribute__((weak_import));
 static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  char text[1024];
+  char text[1280];
   size_t at = 0;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
@@ -445,6 +446,14 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
                  a[22], a[23], a[24], a[25], a[26], a[27]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
+  if (&native_charge_thermal_stats) {
+    static const char f_ct[] BDE_DC =
+      "charger-thermal: fl=%x v=%d q=%d c=%d w=%d chg=%d usb=%d lvl=%x fcc=%d/%d sets=%d/%d res=%d/%d fault=%d ticks=%d\n";
+    const volatile int32_t *t = native_charge_thermal_stats;
+    int n = snprintf(text + at, sizeof text - at, f_ct,
+                     t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
 #pragma clang diagnostic pop
   if (!at) return ENOTSUP;
   text[at] = 0;
@@ -453,6 +462,68 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
 static const char d_chg_diag[] BDE_DC = "Read-only battery, charger and MiPPS auth telemetry";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_charger_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_charger_diag, "A",
             d_chg_diag);
+
+// Read-only live QSH ALS, QRTR, TFTP and FastRPC sensorspd counters; reading never touches hardware or blocks.
+// Read with `sysctl -n kern.unixnu_als_diag`.
+extern volatile int32_t native_als_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_qrtr_stats[16] __attribute__((weak_import));
+extern char native_qrtr_text[96] __attribute__((weak_import));
+extern volatile int32_t native_tftp_stats[8] __attribute__((weak_import));
+extern volatile int32_t native_fastrpc_stats[16] __attribute__((weak_import));
+static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char text[1024];
+  size_t at = 0;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  if (&native_als_stats) {
+    static const char f_als[] BDE_DC =
+      "als: m=%d st=%d n=%d:%d rx=%d err=%d smp=%d tx=%d mlux=%d sm=%d nits=%d upd=%d sup=%d man=%d on=%d txe=%d\n";
+    const volatile int32_t *a = native_als_stats;
+    int n = snprintf(text + at, sizeof text - at, f_als,
+                     a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                     a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_qrtr_stats) {
+    static const char f_qrtr[] BDE_DC =
+      "qrtr: st=%d rx=%d data=%d bad=%d tx=%d ref=%d req=%d ans=%d node=%d svc=%d up=%d dn=%d unrt=%d last=%x\n";
+    const volatile int32_t *q = native_qrtr_stats;
+    int n = snprintf(text + at, sizeof text - at, f_qrtr,
+                     q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7],
+                     q[8], q[9], q[10], q[11], q[12], q[13]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_qrtr_text && native_qrtr_text[0]) {
+    static const char f_qt[] BDE_DC = "qrtr-svc: %.95s\n";
+    int n = snprintf(text + at, sizeof text - at, f_qt, native_qrtr_text);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_tftp_stats) {
+    static const char f_tftp[] BDE_DC =
+      "tftp: att=%d rrq=%d wrq=%d srv=%d eno=%d rx=%d\n";
+    const volatile int32_t *t = native_tftp_stats;
+    int n = snprintf(text + at, sizeof text - at, f_tftp,
+                     t[0], t[1], t[2], t[3], t[4], t[5]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_fastrpc_stats) {
+    static const char f_frpc[] BDE_DC =
+      "fastrpc: st=%d rv=%d cb=%d rx=%d flis=%d hit=%d miss=%d wr=%d dma=%x heap=%x up=%d def=%d tx=%d sc=%x h=%x ro=%d\n";
+    const volatile int32_t *f = native_fastrpc_stats;
+    int n = snprintf(text + at, sizeof text - at, f_frpc,
+                     f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
+                     f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+#pragma clang diagnostic pop
+  if (!at) return ENOTSUP;
+  text[at] = 0;
+  return SYSCTL_OUT(req, text, at + 1);
+}
+static const char d_als_diag[] BDE_DC = "Read-only QSH ALS, QRTR, TFTP and FastRPC sensorspd telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_als_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_als_diag, "A",
+            d_als_diag);
 
 // The cached CPU sampler is independent of diagnostic export; reading never polls hardware or starts the governor.
 #include "CpuFreqSnapshot.h"
