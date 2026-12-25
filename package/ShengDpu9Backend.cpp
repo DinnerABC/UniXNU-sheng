@@ -924,6 +924,12 @@ bool native_adreno_dpu_ubwc_ready(void) {
     return native_dpu_ubwc_ready();
 }
 
+uint32_t native_dpu_ubwc_hbb(void) {
+    return __atomic_load_n(&gDpu9.ubwcReady, __ATOMIC_ACQUIRE)
+        ? gDpu9.ubwc.highestBankBit
+        : sm8550_dpu9::kUbwcDefaultHbb;
+}
+
 void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical) {
     if (slot < kScanoutMaxSlots) __atomic_store_n(&gScanoutSlotPa[slot], physical, __ATOMIC_RELEASE);
 }
@@ -1043,6 +1049,35 @@ bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, void **out_comp,
     if (out_pixel_pitch) *out_pixel_pitch = pitch;
     if (out_flag_pitch) *out_flag_pitch = flag;
     syncUbwcDiag();
+    return true;
+}
+
+bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *out_total_bytes,
+                                   uint32_t *out_pixel_offset, uint32_t *out_pixel_pitch,
+                                   uint32_t *out_flag_pitch) {
+    if (!anchor_pa) return false;
+#ifndef SHENG_DPU9_HOST_TEST
+    if (!gUbwcLock) return false;
+#endif
+    bool found = false;
+    uint32_t total = 0u, off = 0u, pitch = 0u, flag = 0u;
+    ubwcLock();
+    for (const auto &e : gUbwcEntries) {
+        if (e.physical == anchor_pa) {
+            total = e.totalBytes;
+            off = e.pixelOffset;
+            pitch = e.pixelPitch;
+            flag = e.flagPitch;
+            found = true;
+            break;
+        }
+    }
+    ubwcUnlock();
+    if (!found) return false;
+    if (out_total_bytes) *out_total_bytes = total;
+    if (out_pixel_offset) *out_pixel_offset = off;
+    if (out_pixel_pitch) *out_pixel_pitch = pitch;
+    if (out_flag_pitch) *out_flag_pitch = flag;
     return true;
 }
 

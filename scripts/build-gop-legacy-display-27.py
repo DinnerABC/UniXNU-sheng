@@ -273,26 +273,7 @@ require(pure <= set(owned), 'Every original abstract slot is implemented by the 
 undefined = {n for n, _, k in symbols if k == 1 and 'IOMobileFramebufferLegacy' in n}
 require(undefined <= set(bindings), 'Every original-class import is bound: ' + ', '.join(sorted(undefined - set(bindings))))
 
-asm = OUT / 'original-bindings.S'
-# Absolute symbols get no fixup: a pointer to one is neither signed nor moved. Every original function is therefore reached through
-# an owned stub in kernel text (the vtable signs and moves it like any native code), whose branch lands on the original. Data
-# symbols are reached through GOT entries, which keep their absolute value.
-DATA = {'__ZN25IOMobileFramebufferLegacy10gMetaClassE', '__ZTV25IOMobileFramebufferLegacy'}
-text, addresses = '.text\n.p2align 2\n', ''
-for name, va in sorted(bindings.items()):
-    target = f'{va:#x}'
-    if name in DATA:
-        # Reached through GOT entries: plain pointers that the emitter does not move.
-        addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
-    else:
-        # The absolute target lives in the other object, so the branch stays a relocation the linker resolves.
-        addresses += f'.globl {name}.original\n.set {name}.original, {target}\n'
-        text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
-asm.write_text(text)
-(OUT / 'original-addresses.S').write_text(addresses)
 sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
-run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', asm, '-o', OUT / 'original-bindings.o'])
-run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / 'original-addresses.S', '-o', OUT / 'original-addresses.o'])
 llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
 late = OUT / 'NativeLegacyDisplay.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
@@ -421,7 +402,20 @@ extern "C" int boot_progress_prepare_scanout(void) {return 1;}
 extern "C" void boot_progress_cancel_scanout(void) {}
 extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
-''')
+// Backlight is owned by AppleARMBacklight on sheng; strong stubs (not weak, which emits chained-fixup imports rejected by XnuPrelink)
+// satisfy GopFramebuffer weak_import hooks on static arm64e kernel links.
+extern "C" IOReturn qcom_dsi_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
+extern "C" IOReturn sheng_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
+extern "C" IOReturn qcom_dsi_backlight_set_nits(int32_t) {return kIOReturnUnsupported;}
+''' + ('''// Fixture omits planar IOSurface getters; strong zero/null fallbacks keep static arm64e links free of chained-fixup imports.
+extern "C" uint64_t native_legacy_surface_plane_offset(OSObject *,uint32_t) {return 0;}
+extern "C" uint64_t native_legacy_surface_plane_stride(OSObject *,uint32_t) {return 0;}
+extern "C" uint64_t native_legacy_surface_plane_width(OSObject *,uint32_t) {return 0;}
+extern "C" uint64_t native_legacy_surface_plane_height(OSObject *,uint32_t) {return 0;}
+extern "C" uint64_t native_legacy_surface_plane_element(OSObject *,uint32_t) {return 0;}
+extern "C" uint64_t native_legacy_surface_plane_size(OSObject *,uint32_t) {return 0;}
+extern "C" OSObject *native_legacy_surface_copy_value(OSObject *,const char *,uint32_t *) {return nullptr;}
+''' if '_native_legacy_surface_plane_offset' not in abi['bindings'] else ''))
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 # The keystore state service (AppleKeyStoreState) and its probe, unchanged from iPadOS 17.
 keystore_source = ROOT / 'kits/sheng/KeyStoreProbe.cpp'
@@ -552,6 +546,112 @@ compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
 input_objects = [hid_late, keyboard_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o'] + \
     [SRC / (stem + '.o') for stem in ('TouchProbe', 'ButtonProbe', 'GeniSpi', 'NvtProtocol', 'NvtTouchCore', 'NvtFirmware')]
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
+# macOS native ALS IOHIDEventService (ShengAlsHidService.cpp): compiled with the same pinned public IOHIDFamily
+# headers as NativeHidInput/KeyboardCover and PAC-verified against scripts/hid-event-service-<BUILD>.json.
+ALS_HID_ABI_PATH = Path(__file__).resolve().with_name(f'hid-event-service-{BUILD}.json')
+HAS_ALS_HID = MACOS and ALS_HID_ABI_PATH.is_file()
+if HAS_ALS_HID:
+    ALS_HID_DIR = OUT / 'als-hid'
+    ALS_HID_DIR.mkdir(exist_ok=True)
+    # Public IOHIDFamily source drops omit IOKit/hid/IOHIDEventTypes.h; supply the Apple ABI typedefs
+    # and ALS event enum needed by IOHIDEvent.h / IOHIDEventService.h (PAC-checked below).
+    als_hid_inc = ALS_HID_DIR / 'include/IOKit/hid'
+    als_hid_inc.mkdir(parents=True, exist_ok=True)
+    (als_hid_inc / 'IOHIDEventTypes.h').write_text(
+        '#ifndef _IOKIT_HID_IOHIDEVENTTYPES_H\n'
+        '#define _IOKIT_HID_IOHIDEVENTTYPES_H\n'
+        '#include <stdint.h>\n'
+        'typedef uint32_t IOHIDEventType;\n'
+        'typedef uint32_t IOHIDEventField;\n'
+        'typedef uint32_t IOHIDEventOptionBits;\n'
+        'typedef uint8_t IOHIDEventPhaseBits;\n'
+        'typedef uint32_t IOHIDEventTimestampType;\n'
+        'typedef uint32_t IOHIDBiometricEventType;\n'
+        'typedef uint32_t IOHIDDigitizerTransducerType;\n'
+        'typedef uint32_t IOHIDUnicodeEncodingType;\n'
+        'typedef uint32_t IOHIDGenericGestureType;\n'
+        'typedef uint32_t IOHIDMotionType;\n'
+        'typedef uint32_t IOHIDMotionPath;\n'
+        'typedef uint32_t IOHIDPowerType;\n'
+        'typedef uint32_t IOHIDPowerSubType;\n'
+        'typedef uint32_t IOHIDProximityDetectionMask;\n'
+        'typedef double IOHIDDouble;\n'
+        'typedef double IOHIDFloat;\n'
+        'enum {\n'
+        '    kIOHIDEventTypeNULL = 0,\n'
+        '    kIOHIDEventTypeAmbientLightSensor = 12,\n'
+        '};\n'
+        'enum {\n'
+        '    kIOHIDEventOptionNone = 0,\n'
+        '    kIOHIDEventOptionContinuousTime = (1u << 23),\n'
+        '};\n'
+        '#endif\n'
+    )
+    als_hid_abi = json.loads(ALS_HID_ABI_PATH.read_text())
+    require(als_hid_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'ALS HIDEventService fixture of the same collection')
+    als_hid_slots = [(int(t, 16), int(d, 16)) for t, d in als_hid_abi['slots']]
+    als_hid_pure = {i for i, (t, _) in enumerate(als_hid_slots) if t == PURE_TARGET}
+    als_hid_command, i = [], 0
+    while i < len(hid_command):
+        value = hid_command[i]
+        if value == hid_source:
+            als_hid_command.append(str(ROOT / 'kits/sheng/ShengAlsHidService.cpp'))
+        elif value in ('-o', '-MF'):
+            als_hid_command += [value, str(ALS_HID_DIR / ('ShengAlsHidService.o' if value == '-o' else 'ShengAlsHidService.d'))]
+            i += 1
+        elif value != '-DNATIVE_HID_SOURCE_API=1':
+            als_hid_command.append(value)
+        i += 1
+    als_hid_command += ['-Oz', '-I', str(ROOT / 'kits/sheng'), '-I', str(ALS_HID_DIR / 'include')]
+    run(als_hid_command, cwd=r['directory'])
+    als_hid_raw = (ALS_HID_DIR / 'ShengAlsHidService.o').read_bytes()
+    als_hid_found = object_symbols(als_hid_raw)
+    als_hid_vtables = [n for n, _, k in als_hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+    als_hid_bindings = {n: int(v, 16) + slide for n, v in als_hid_abi['bindings'].items()}
+    als_by_div = {}
+    for idx, (_, d) in enumerate(als_hid_slots):
+        als_by_div.setdefault(d, []).append(idx)
+    als_slot_of = {}
+    for vt_name in als_hid_vtables:
+        for idx, entry in enumerate(object_vtable(als_hid_raw, als_hid_found, vt_name, len(als_hid_slots))):
+            if entry and '17IOHIDEventService' in entry[0]:
+                require(als_slot_of.setdefault(entry[0], idx) == idx, f'{entry[0]}: one slot in ShengAlsHidService vtable')
+    for name in sorted({n for n, _, k in als_hid_found if k == 1 and ('17IOHIDEventService' in n)} - set(als_hid_bindings)):
+        if name in als_slot_of:
+            slot = als_slot_of[name]
+        else:
+            matches = als_by_div.get(discriminator(name[1:]), [])
+            require(len(matches) == 1, f'{name}: one original IOHIDEventService slot with its discriminator')
+            slot = matches[0]
+        require(slot not in als_hid_pure, f'{name}: not an abstract original slot')
+        als_hid_bindings[name] = als_hid_slots[slot][0] + slide
+    for vt_name in als_hid_vtables:
+        entries = object_vtable(als_hid_raw, als_hid_found, vt_name, len(als_hid_slots))
+        require(all(entries), f'{vt_name}: at least the {len(als_hid_slots)} IOHIDEventService entries')
+        for idx, (name, word) in enumerate(entries):
+            require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == als_hid_slots[idx][1],
+                    f'{vt_name} slot {idx} ({name}) signed with the original diversity {als_hid_slots[idx][1]:#x}')
+            if '17IOHIDEventService' in name:
+                require(als_hid_bindings.get(name) == als_hid_slots[idx][0] + slide, f'{vt_name} slot {idx} ({name}) is the original entry')
+    ALS_HID_DATA = {'__ZN17IOHIDEventService10gMetaClassE', '__ZTV17IOHIDEventService'}
+    als_text, als_addrs = '.text\n.p2align 2\n', ''
+    for name, va in sorted(als_hid_bindings.items()):
+        if name in hid_bindings:
+            continue
+        if name in ALS_HID_DATA:
+            als_addrs += f'.globl {name}\n.set {name}, {va:#x}\n'
+        else:
+            als_addrs += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+            als_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+    (ALS_HID_DIR / 'als-hid-bindings.S').write_text(als_text)
+    (ALS_HID_DIR / 'als-hid-addresses.S').write_text(als_addrs)
+    for stem in ('als-hid-bindings', 'als-hid-addresses'):
+        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', ALS_HID_DIR / (stem + '.S'), '-o', ALS_HID_DIR / (stem + '.o')])
+    als_hid_late = ALS_HID_DIR / 'ShengAlsHidService.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengAlsHidService.cpp',
+         ALS_HID_DIR / 'ShengAlsHidService.o', als_hid_late])
+    input_objects += [als_hid_late, ALS_HID_DIR / 'als-hid-bindings.o', ALS_HID_DIR / 'als-hid-addresses.o']
+    print(f'HID ALS: {len(als_hid_bindings)} original IOHIDEventService bindings, vtables {als_hid_vtables} match the original diversities')
 # The iPadOS 17 board drivers, unchanged: CPU frequency, WiFi, audio DSP (and the battery manager on it), speaker and microphone,
 # brightness, battery and panel timing. Their classes derive from xnu's own (IOService, IOUserClient, IOPMPowerSource), so the native
 # kernel flags give them the kernel's ABI. Classes registered late leave __mod_init_func; their probes run the initializers.
@@ -709,10 +809,15 @@ xhci_slots = [(int(t, 16), int(d, 16)) for t, d in xhci_abi['slots']]
 xhci_methods = {int(k): v for k, v in xhci_abi['methods'].items()}
 xhci_names = ({int(k): v for k, v in xhci_abi['macros'].items()} if 'macros' in xhci_abi else
               {188: 'XHCI_DESIRED_POWER', 315: 'XHCI_READ64', 317: 'XHCI_WRITE64'})
+# QcomDwc3 services the secondary interrupters itself when the layout names these methods.
+xhci_has_intr_hooks = {'isochronousInterrupt', 'ioInterrupt', 'ringDoorbell'} <= {m['name'] for m in xhci_methods.values()}
 xhci_header = '''// Generated from the reviewed AppleUSBXHCI fixture; opaque private storage only.
 #pragma once
 #include <IOKit/IOService.h>
+class IOInterruptEventSource;
 '''
+if xhci_has_intr_hooks:
+    xhci_header += '#define QCOM_DWC3_HAS_XHCI_INTR_HOOKS 1\n'
 for slot, macro in xhci_names.items():
     xhci_header += f'#define {macro} {xhci_methods[slot]["name"]}\n'
 xhci_header += f'''class AppleUSBXHCI : public IOService {{
@@ -1021,8 +1126,8 @@ if MACOS:
             ext_owned.append(i)
         elif '25IOMobileFramebufferLegacy' in name:
             require(i not in pure, f'{ext_vt}: unresolved abstract target at slot {i}')
-            require(bindings.get(name) == slots[i][0] + slide,
-                    f'{ext_vt} slot {i} ({name}) bound in original-bindings.S')
+            require(bindings.setdefault(name, slots[i][0] + slide) == slots[i][0] + slide,
+                    f'{ext_vt} slot {i} ({name}) one original address per name')
         else:
             require(i < BASE and slots[i][0] not in legacy_family,
                     f'{ext_vt} slot {i} ({name}) inherited unchanged by original family')
@@ -1035,6 +1140,27 @@ if MACOS:
          '--globalize-symbol=__GLOBAL__sub_I_ShengExternalDisplay.cpp', ext_obj, ext_late])
     input_objects.append(ext_late)
     print(f'ExternalDisplay: {len(ext_owned)} owned, {ext_vt} matches all {len(slots)} original diversities')
+# Emit shared IOMobileFramebufferLegacy stubs after scanning all subclasses (NativeLegacyDisplay and ShengExternalDisplay)
+# so any non-pure base slot overridden by one subclass and inherited by another (e.g. setProperties) is bound.
+asm = OUT / 'original-bindings.S'
+# Absolute symbols get no fixup: a pointer to one is neither signed nor moved. Every original function is therefore reached through
+# an owned stub in kernel text (the vtable signs and moves it like any native code), whose branch lands on the original. Data
+# symbols are reached through GOT entries, which keep their absolute value.
+DATA = {'__ZN25IOMobileFramebufferLegacy10gMetaClassE', '__ZTV25IOMobileFramebufferLegacy'}
+text, addresses = '.text\n.p2align 2\n', ''
+for name, va in sorted(bindings.items()):
+    target = f'{va:#x}'
+    if name in DATA:
+        # Reached through GOT entries: plain pointers that the emitter does not move.
+        addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        # The absolute target lives in the other object, so the branch stays a relocation the linker resolves.
+        addresses += f'.globl {name}.original\n.set {name}.original, {target}\n'
+        text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+asm.write_text(text)
+(OUT / 'original-addresses.S').write_text(addresses)
+run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', asm, '-o', OUT / 'original-bindings.o'])
+run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / 'original-addresses.S', '-o', OUT / 'original-addresses.o'])
 print(f'Board drivers: {len(board_objects)} objects')
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
@@ -1106,6 +1232,8 @@ if MACOS:
                 KITS / 'SoftwareAesProbe.cpp', KITS / 'FairPlayIdentity.cpp', KITS / 'FairPlayIdentity.h',
                 KITS / 'ShengExternalDisplay.cpp',
                 Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
+    if HAS_ALS_HID:
+        sources += [KITS / 'ShengAlsHidCore.h', KITS / 'ShengAlsHidService.cpp', ALS_HID_ABI_PATH]
 if keyboard_firmware is not None:
     sources += [keyboard_firmware]
 sources += [DEVICE / 'scripts' / name for name in ('prepare-sheng-stock-audio.py', 'sheng_stock_audio.py', 'sheng_cs35_firmware.py')]
