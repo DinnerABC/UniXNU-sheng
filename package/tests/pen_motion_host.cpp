@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#include "../../../drivers/ShengHidInput/PenMotion.h"
+#include "../../drivers/ShengHidInput/PenMotion.h"
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>

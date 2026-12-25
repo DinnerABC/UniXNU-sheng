@@ -2,7 +2,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#include "../../../package/ShengPenPower.h"
+#include "../ShengPenPower.h"
 static const uint32_t all = (1u << PenPowerFields) - 1;
 static const unsigned order[] = {0,1,5,6,8,4,7,2,3,0,1};
 static void response(uint8_t r[24], unsigned field, uint32_t value, uint32_t error) {

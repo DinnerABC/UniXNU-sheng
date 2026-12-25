@@ -25,18 +25,6 @@
 
 extern "C" bool native_hid_pen_report(int, int, unsigned, unsigned, int, int);
 extern "C" bool native_hid_pen_ble_sample(uint32_t *, uint64_t *, uint32_t *) __attribute__((weak_import));
-static uint64_t penPressureTime;
-static unsigned penPressure, penButtons;
-
-extern "C" void sheng_pen_update(unsigned kind, unsigned value)
-{
-    if (kind == 0) {
-        __atomic_store_n(&penPressure, value, __ATOMIC_RELAXED);
-        __atomic_store_n(&penPressureTime, mach_absolute_time(), __ATOMIC_RELEASE);
-    } else {
-        __atomic_store_n(&penButtons, value, __ATOMIC_RELEASE);
-    }
-}
 #endif
 extern "C" {
 #include "GeniSpi.h"
@@ -1151,16 +1139,11 @@ static void touchThread(void *, wait_result_t) {
                         uint64_t bleTime = 0;
                         const bool kernelBle = &native_hid_pen_ble_sample &&
                             native_hid_pen_ble_sample(&blePressure, &bleTime, &bleButtons);
-                        const uint64_t pressureTime = kernelBle ? bleTime :
-                            __atomic_load_n(&penPressureTime, __ATOMIC_ACQUIRE);
-                        const unsigned pressureValue = kernelBle ? blePressure :
-                            __atomic_load_n(&penPressure, __ATOMIC_RELAXED);
                         // Sample the clock after the pressure timestamp: a BLE
                         // update on another CPU can be newer than lastPen.
-                        const unsigned pressure = shengPen::currentPressure(pressureValue, pressureTime,
-                            mach_absolute_time(), pressureTimeout);
-                        const unsigned buttons = kernelBle ? bleButtons :
-                            __atomic_load_n(&penButtons, __ATOMIC_ACQUIRE);
+                        const unsigned pressure = kernelBle ? shengPen::currentPressure(blePressure, bleTime,
+                            mach_absolute_time(), pressureTimeout) : 0;
+                        const unsigned buttons = kernelBle ? bleButtons : 0;
                         const unsigned flags = shengPen::inRange | (pressure ? shengPen::tip : 0) | (buttons << 2);
                         penPoint = point;
                         penActive = native_hid_pen_report(point.x, point.y, pressure, flags, point.tiltX, point.tiltY) || penActive;
