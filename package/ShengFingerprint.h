@@ -49,6 +49,14 @@ enum {
     ShengFpQseeTaLoaded = 5,
     ShengFpQseeCmdReady = 6,
     ShengFpQseeSensorInit = 7,
+    ShengFpQseeBioReady = 8,
+};
+
+enum {
+    ShengFpBioIdle = 0,
+    ShengFpBioPending = 1,
+    ShengFpBioReady = 2,
+    ShengFpBioFailed = 3,
 };
 
 /* fpcsheng.mbn QSEE command router protocol (verified from stock fpcsheng.mbn PT_LOAD#1 disassembly):
@@ -64,6 +72,10 @@ enum {
 #define SHENG_FP_CTL_RESET          2
 #define SHENG_FP_CTL_LOAD_KM        3
 #define SHENG_FP_CTL_SELECT_TA      4
+#define SHENG_FP_CTL_SYNC_AUTH_KEY  5
+#define SHENG_FP_CTL_WAIT_IRQ       6
+#define SHENG_FP_CTL_DEEP_SLEEP     7
+#define SHENG_FP_WAIT_IRQ_MAX_MS    30000u
 #define SHENG_FP_TA_SEL_FPC         0u
 #define SHENG_FP_TA_SEL_KM          1u
 #define SHENG_FP_CTL_MIN_CMD_BYTES  4u
@@ -72,11 +84,22 @@ enum {
 #define SHENG_FP_CTL_REQ_HDR_BYTES  4u
 #define SHENG_FP_CTL_RSP_HDR_BYTES  8u
 
+#define SHENG_FP_TA_TARGET_HW_AUTH  3u /* 0x03: fpc_ta_hw_auth_module */
 #define SHENG_FP_TA_TARGET_DB       4u
 #define SHENG_FP_TA_TARGET_TEST     5u
 #define SHENG_FP_TA_TARGET_SENSOR   10u /* 0x0a: fpc_ta_sensor_module */
 #define SHENG_FP_TA_TARGET_BIO      11u /* 0x0b: fpc_ta_bio_module */
 #define SHENG_FP_TA_TARGET_COMMON   12u /* 0x0c: fpc_ta_common_module */
+
+#define SHENG_FP_TA_HW_AUTH_GET_CHAL      2u
+#define SHENG_FP_TA_HW_AUTH_SET_HAT       3u
+#define SHENG_FP_TA_HW_AUTH_SET_KEY       5u
+#define SHENG_FP_TA_HW_AUTH_KEY_CMD_SIZE  0x140u
+#define SHENG_FP_TA_HW_AUTH_KEY_MAX_BYTES 224u
+
+#define SHENG_FP_KM_CMD_GET_AUTH_KEY      0x00000205u
+#define SHENG_FP_KM_AUTH_TYPE_FP          2u
+#define SHENG_FP_KM_AUTH_KEY_REQ_SIZE     16u
 
 #define SHENG_FP_TA_COMMON_PING     0u
 #define SHENG_FP_TA_COMMON_GET_VER  1u
@@ -139,6 +162,9 @@ typedef struct {
     uint32_t qsee_fw_bytes;
     int32_t ta_ver_rc;
     int32_t ta_sensor_rc;
+    uint32_t bio_state;
+    int32_t ta_bio_rc;
+    uint32_t auth_key_synced;
     char ta_ver[48];
 } ShengFpState;
 
@@ -212,6 +238,92 @@ static inline uint32_t sheng_fp_pack_ta_sensor_init(uint8_t *buf, uint32_t cap)
 {
     return sheng_fp_pack_ta_cmd(buf, cap, SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_INIT,
                                 SHENG_FP_TA_SENSOR_MIN_SIZE);
+}
+
+static inline uint32_t sheng_fp_pack_ta_sensor_deep_sleep(uint8_t *buf, uint32_t cap)
+{
+    return sheng_fp_pack_ta_cmd(buf, cap, SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_DEEP_SLEEP,
+                                SHENG_FP_TA_SENSOR_MIN_SIZE);
+}
+
+static inline uint32_t sheng_fp_pack_ta_bio_init(uint8_t *buf, uint32_t cap)
+{
+    return sheng_fp_pack_ta_cmd(buf, cap, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_INIT,
+                                SHENG_FP_TA_BIO_MIN_SIZE);
+}
+
+static inline int sheng_fp_is_bio_init_cmd(const uint8_t *payload, uint32_t len)
+{
+    return payload != NULL && len >= 8u &&
+           sheng_fp_get_le32(payload + 0x00) == SHENG_FP_TA_TARGET_BIO &&
+           sheng_fp_get_le32(payload + 0x04) == SHENG_FP_TA_BIO_INIT;
+}
+
+/* Kernel-side single-shot BIO_INIT guard: the stock TA leaks algorithm instances on
+ * repeated BIO_INIT (pool limit 8). Returns 1 when caller must invoke TA BIO_INIT,
+ * 0 when already initialized (idempotent success), or -1 when failed/interrupted. */
+static inline int sheng_fp_bio_guard_begin(ShengFpState *st, int32_t *cached_rc_out)
+{
+    if (!st) return -1;
+    if (st->bio_state == ShengFpBioReady) {
+        if (cached_rc_out) *cached_rc_out = 0;
+        return 0;
+    }
+    if (st->bio_state == ShengFpBioPending || st->bio_state == ShengFpBioFailed) {
+        if (cached_rc_out) *cached_rc_out = st->ta_bio_rc ? st->ta_bio_rc : -1;
+        return -1;
+    }
+    st->bio_state = ShengFpBioPending;
+    st->ta_bio_rc = -1;
+    return 1;
+}
+
+static inline void sheng_fp_bio_guard_finish(ShengFpState *st, int transport_rc, int32_t ta_rc)
+{
+    if (!st) return;
+    if (transport_rc == 0 && ta_rc == 0) {
+        st->bio_state = ShengFpBioReady;
+        st->ta_bio_rc = 0;
+        if (st->qsee_stage < ShengFpQseeBioReady) st->qsee_stage = ShengFpQseeBioReady;
+    } else {
+        st->bio_state = ShengFpBioFailed;
+        st->ta_bio_rc = (transport_rc == 0 && ta_rc != 0) ? ta_rc : -1;
+    }
+}
+
+static inline uint32_t sheng_fp_pack_km_get_auth_key(uint8_t *buf, uint32_t cap)
+{
+    if (!buf || cap < SHENG_FP_KM_AUTH_KEY_REQ_SIZE) return 0;
+    memset(buf, 0, SHENG_FP_KM_AUTH_KEY_REQ_SIZE);
+    sheng_fp_put_le32(buf + 0, SHENG_FP_KM_CMD_GET_AUTH_KEY);
+    sheng_fp_put_le32(buf + 4, SHENG_FP_KM_AUTH_TYPE_FP);
+    return SHENG_FP_KM_AUTH_KEY_REQ_SIZE;
+}
+
+static inline int sheng_fp_parse_km_auth_key(const uint8_t *rsp, uint32_t rsp_len,
+                                             uint32_t *key_off_out, uint32_t *key_len_out)
+{
+    if (!rsp || !key_off_out || !key_len_out || rsp_len < 12u) return -1;
+    const int32_t st = (int32_t)sheng_fp_get_le32(rsp + 0);
+    const uint32_t off = sheng_fp_get_le32(rsp + 4);
+    const uint32_t len = sheng_fp_get_le32(rsp + 8);
+    if (st != 0 || len == 0 || len > SHENG_FP_TA_HW_AUTH_KEY_MAX_BYTES) return -1;
+    if (off > rsp_len || len > rsp_len - off) return -1;
+    *key_off_out = off;
+    *key_len_out = len;
+    return 0;
+}
+
+static inline uint32_t sheng_fp_pack_ta_set_auth_key(uint8_t *buf, uint32_t cap,
+                                                     const uint8_t *key, uint32_t key_len)
+{
+    if (!key || key_len == 0 || key_len > SHENG_FP_TA_HW_AUTH_KEY_MAX_BYTES) return 0;
+    if (!sheng_fp_pack_ta_cmd(buf, cap, SHENG_FP_TA_TARGET_HW_AUTH, SHENG_FP_TA_HW_AUTH_SET_KEY,
+                              SHENG_FP_TA_HW_AUTH_KEY_CMD_SIZE))
+        return 0;
+    sheng_fp_put_le32(buf + 0x14, key_len);
+    memcpy(buf + 0x18, key, key_len);
+    return SHENG_FP_TA_HW_AUTH_KEY_CMD_SIZE;
 }
 
 static inline int sheng_fp_ctl_parse_req(const uint8_t *hdr, size_t frame_len, uint32_t max_cmd_bytes,
@@ -377,12 +489,13 @@ static inline int sheng_fp_format_status(const ShengFpState *st, char *buf, size
     if (!st || !buf || cap == 0) return -1;
     if (st->qsee_stage >= ShengFpQseeTaLoaded) {
         return snprintf(buf, cap,
-                        "sensor=fpc1020 rail=%s(%umV) rst=%u irq=%u stage=%d powered=%u resets=%u irq_lvl=%u edges=%u err=%u qsee=%d ta=0x%x fw=%u qerr=%d qres=0x%x vrc=0x%x src=0x%x ver=%s",
+                        "sensor=fpc1020 rail=%s(%umV) rst=%u irq=%u stage=%d powered=%u resets=%u irq_lvl=%u edges=%u err=%u qsee=%d ta=0x%x fw=%u qerr=%d qres=0x%x vrc=0x%x src=0x%x ver=%s bio=%u brc=0x%x key=%u",
                         SHENG_FP_SUPPLY_NAME, SHENG_FP_SUPPLY_MV, SHENG_FP_GPIO_RESET, SHENG_FP_GPIO_IRQ,
                         st->stage, st->powered, st->reset_count, st->irq_level, st->irq_edges, st->last_error,
                         st->qsee_stage, st->qsee_ta_obj, st->qsee_fw_bytes, st->qsee_err, st->qsee_res,
                         (uint32_t)st->ta_ver_rc, (uint32_t)st->ta_sensor_rc,
-                        st->ta_ver[0] ? st->ta_ver : "-");
+                        st->ta_ver[0] ? st->ta_ver : "-",
+                        st->bio_state, (uint32_t)st->ta_bio_rc, st->auth_key_synced);
     }
     return snprintf(buf, cap,
                     "sensor=fpc1020 rail=%s(%umV) rst=%u irq=%u stage=%d powered=%u resets=%u irq_lvl=%u edges=%u err=%u qsee=%d ta=0x%x fw=%u qerr=%d qres=0x%x",

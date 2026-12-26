@@ -17,7 +17,7 @@ Never initialize Data when updating an existing installation.
 - Supply the original device inputs through `SHENG_STOCK_AUDIO_MANIFEST` locally. No private calibration files are provided here.
 - Maintain the speaker curve, stock DAP calibration, microphone path and timing together. The macOS driver defaults to 10 ms periods, four in-flight buffers, 300 ms playback safety and 40 ms capture safety. Reserve `audio-period-ms`, `audio-inflight`, `audio-lead-ms` and `audio-in-lead-ms` for explicit overrides.
 - Set `SHENG_BLC2=1` for the personal KTZ8866 curve. The slider stays lit at zero while lid and display power events can still blank the panel. Upstream brightness stays available without the flag.
-- Focus Pen is enabled in kernel space with `touch-pen=1` on macOS using the pinned `ShengHidInput` driver. Optional userspace status/auto-pair UI is maintained separately outside the image build.
+- Focus Pen (`touch-pen=1`) and FPC1020 Fingerprint (`fingerprint=1`) keep only pure-kernel drivers (and optional TA firmware data staging) in the image build. Optional userspace apps/PAM/tools are maintained in standalone repositories outside this build.
 
 Target: **macOS 27.3 (`26C5035r`)** (16K CPU / 4K GPU hybrid, `NativeMetal`).
 iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
@@ -42,7 +42,7 @@ iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
 | Battery & Charge | ✅ Working | Dual-gauge, PD/MiPPS, official thermal & bypass, pogo coordination |
 | Sleep & Wake | ✅ Working | Display standby, lid/power-button sleep & wake, core PSCI wait |
 | Ambient Light | ✅ Working | QMI/SNS ALS auto-brightness |
-| Fingerprint | ✅ Working | FPC1020 TA, `Xiaomi Fingerprint.app`, `sudo` PAM (owner TAs) |
+| Fingerprint | ✅ Kernel driver | FPC1020 QSEE/RPMB/BIO_INIT/KeyMint auth-key/IRQ-wait/sleep kernel driver (`org.unixnu.fingerprint`); optional userspace app/PAM built separately |
 | Buttons & LED | ✅ Working | Power/volume keys, status LED |
 | Camera | ✅ Working | Virtual UVC 1.1 (`QcomCamera` via `cam=1`) |
 | Apple Services | ✅ Working | Apple ID / iCloud, Mac App Store, AirPlay, Apple Music |

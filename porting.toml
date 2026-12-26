@@ -695,7 +695,7 @@ result = "The DP pipe model passes 753 checks and the DP core 302. The model cov
 id = "input"
 status = "implemented"
 components = ["ShengHidInput", "ShengNovatekTouch", "QcomGeniSpi"]
-paths = ["drivers/ShengHidInput", "drivers/ShengNovatekTouch", "package/*Touch*", "package/*Hid*", "package/*Button*", "package/ShengFingerprint.h", "package/FingerprintProbe.cpp", "scripts/*touch*", "scripts/*hid*", "scripts/sheng-fp-cli.c", "scripts/build-fingerprint-app.py", "scripts/fp/**"]
+paths = ["drivers/ShengHidInput", "drivers/ShengNovatekTouch", "package/*Touch*", "package/*Hid*", "package/*Button*", "package/ShengFingerprint.h", "package/FingerprintProbe.cpp", "scripts/*touch*", "scripts/*hid*", "scripts/check-fingerprint-host.py", "scripts/stage-fingerprint-firmware.py", "firmware/fingerprint/**"]
 inputs = ["Novatek NT36532 sensor, GENI SPI controller, pin configuration, reset/interrupt lines, firmware and touch coordinate geometry."]
 configuration = ["Select ShengHidInput, ShengNovatekTouch and QcomGeniSpi; touch=4 and touch-hid=1 select board integration."]
 procedure = ["Read TouchBoard.h and verify the SPI clock and mode against the controller setup.", "Validate protocol reports, contact tracking and coordinate orientation before publishing HID events."]
