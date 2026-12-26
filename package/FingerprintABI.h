@@ -1,0 +1,67 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Frozen native-endian local socket ABI. No pointers or hardware commands.
+ * GET_INFO is additive. Old providers return ENOPROTOOPT. Unknown feature
+ * bits are ignored. A new layout needs a separate option. */
+#ifndef UNIXNU_FINGERPRINT_ABI_H
+#define UNIXNU_FINGERPRINT_ABI_H
+#include <stdint.h>
+#define UNIXNU_FP_CONTROL "org.unixnu.fingerprint"
+#define UNIXNU_FP_GET_STATUS_V1 1
+#define UNIXNU_FP_GET_INFO 8
+#define UNIXNU_FP_INFO_VERSION 1u
+
+#define UNIXNU_FP_CAP_MANAGED_INIT (1u << 0)
+#define UNIXNU_FP_CAP_KEY_SYNC     (1u << 1)
+#define UNIXNU_FP_CAP_WAIT_TOUCH   (1u << 2)
+#define UNIXNU_FP_CAP_SLEEP        (1u << 3)
+
+#define UNIXNU_FP_STATE_POWERED    (1u << 0)
+#define UNIXNU_FP_STATE_KEY_READY  (1u << 1)
+#define UNIXNU_FP_STATE_SLEEPING   (1u << 2)
+#define UNIXNU_FP_STATE_FW_MISSING (1u << 3)
+
+#define UNIXNU_FP_STATE_FW_REJECTED (1u << 4)
+#define UNIXNU_FP_STATE_DEVICE_ERROR (1u << 5)
+
+enum {
+    UnixnuFpIdle = 0,
+    UnixnuFpInitializing = 1,
+    UnixnuFpReady = 2,
+    UnixnuFpFailed = 3
+};
+
+typedef struct {
+    uint32_t version;
+    uint32_t size;
+    uint32_t capabilities;
+    uint32_t state;
+    uint32_t init_state;
+    int32_t init_error; /* provider diagnostic, meaningful only on failure */
+    int32_t key_error;  /* errno from last sync attempt, zero if none */
+    uint32_t max_wait_ms;
+} UnixnuFpInfo;
+
+/* Existing v1 status, including legacy provider diagnostics. */
+typedef struct {
+    uint32_t version;
+    int32_t stage;
+    int32_t qsee_stage;
+    uint32_t powered;
+    uint32_t reset_count;
+    uint32_t irq_level;
+    uint32_t irq_edges;
+    uint32_t last_error;
+    int32_t qsee_err;
+    uint32_t qsee_res;
+    uint32_t qsee_ta_obj;
+    uint32_t qsee_fw_bytes;
+    int32_t ta_ver_rc;
+    int32_t ta_sensor_rc;
+    uint32_t cmd_buf_bytes;
+    uint32_t reserved;
+    char ta_ver[48];
+} UnixnuFpStatusV1;
+
+typedef char UnixnuFpInfoSizeCheck[sizeof(UnixnuFpInfo) == 32 ? 1 : -1];
+typedef char UnixnuFpV1SizeCheck[sizeof(UnixnuFpStatusV1) == 112 ? 1 : -1];
+#endif

@@ -14,6 +14,7 @@
 #include <sys/kern_control.h>
 #include <sys/kern_control_private.h>
 #include <sys/kpi_mbuf.h>
+#include <sys/proc.h>
 #include <sys/errno.h>
 #include <string.h>
 #include "AppsSmmuLock.h"
@@ -178,14 +179,26 @@ struct FpHw {
     uint32_t appLoader;
     uint32_t appController;
     uint32_t kmController;
+    volatile uint32_t sleeping;
     IOLock *cmdLock;
     kern_ctl_ref ctlRef;
 };
 FpHw gFp;
 
+static void zeroSensitive(void *ptr, size_t len) {
+    volatile uint8_t *p = static_cast<volatile uint8_t *>(ptr);
+    for (size_t i = 0; i < len; ++i) p[i] = 0;
+    __asm__ volatile("" ::: "memory");
+}
+
 int hwResetSet(void *ctx, uint32_t high);
 int hwIrqRead(void *ctx, uint32_t *level);
 void syncStats();
+errno_t loadKmTa();
+int sendKmCmdLocked(const uint8_t *req, uint32_t reqBytes, uint8_t *rsp, uint32_t rspCap, uint32_t &rspOutBytes);
+int ensureBioInitLocked(int32_t &taStatusOut);
+errno_t syncAuthKeyLocked();
+errno_t syncAuthKey();
 
 int fpRpmbInitDevice() {
     if (gFp.rpmbInited) return 0;
@@ -570,7 +583,97 @@ void probeQseeChannel() {
         gFp.state.ta_sensor_rc = senStatus;
         if (senStatus == 0) gFp.state.qsee_stage = ShengFpQseeSensorInit;
     }
+    // Run single-shot BIO_INIT in kernel space so userspace can never exhaust the
+    // stock TA's 8-instance algorithm pool across invocations or processes.
+    if (gFp.state.qsee_stage >= ShengFpQseeSensorInit) {
+        int32_t bioStatus = -1;
+        (void)ensureBioInitLocked(bioStatus);
+    }
     if (gFp.cmdLock) IOLockUnlock(gFp.cmdLock);
+
+    // Opportunistically load keymint.mbn and sync the TrustZone HMAC auth key
+    // directly inside kernel space (no key material ever exposed to userspace).
+    if (gFp.state.qsee_stage >= ShengFpQseeBioReady) (void)syncAuthKey();
+}
+
+// Firmware I/O may sleep. Serialize only the trusted operation and status publication.
+errno_t syncAuthKey() {
+    if (!gFp.cmdLock) return ENXIO;
+    const errno_t loadError = loadKmTa();
+    IOLockLock(gFp.cmdLock);
+    const errno_t rc = gFp.state.auth_key_synced ? 0 :
+        (loadError ? loadError : syncAuthKeyLocked());
+    gFp.state.key_error = rc;
+    IOLockUnlock(gFp.cmdLock);
+    return rc;
+}
+
+int ensureBioInitLocked(int32_t &taStatusOut) {
+    int32_t cached = -1;
+    const int action = sheng_fp_bio_guard_begin(&gFp.state, &cached);
+    if (action == 0) {
+        taStatusOut = 0;
+        return 0;
+    }
+    if (action < 0) {
+        taStatusOut = cached;
+        return 0;
+    }
+    if (!gFp.appController || !gFp.qseeCmd.va) {
+        sheng_fp_bio_guard_finish(&gFp.state, -1, -1);
+        taStatusOut = -1;
+        return -1;
+    }
+    const uint32_t bioLen = sheng_fp_pack_ta_bio_init(static_cast<uint8_t *>(gFp.qseeCmd.va), gFp.qseeCmd.size);
+    int32_t bioStatus = -1;
+    const int rc = bioLen ? sendTaCmdLocked(bioLen, bioStatus) : -1;
+    sheng_fp_bio_guard_finish(&gFp.state, rc, bioStatus);
+    taStatusOut = gFp.state.ta_bio_rc;
+    IOLog("[fingerprint] kernel BIO_INIT rc=%d ta_status=%d (0x%x) bio_state=%u\n",
+          rc, taStatusOut, static_cast<uint32_t>(taStatusOut), gFp.state.bio_state);
+    return rc;
+}
+
+errno_t syncAuthKeyLocked() {
+    if (gFp.state.auth_key_synced) return 0;
+    if (!gFp.appController || !gFp.kmController || !gFp.qseeCmd.va) return ENXIO;
+    uint8_t kmReq[SHENG_FP_KM_AUTH_KEY_REQ_SIZE];
+    const uint32_t reqLen = sheng_fp_pack_km_get_auth_key(kmReq, sizeof kmReq);
+    if (!reqLen) return EINVAL;
+    uint8_t *kmRsp = static_cast<uint8_t *>(IOMallocData(4096u));
+    if (!kmRsp) return ENOMEM;
+    uint32_t rspLen = 0;
+    const int kmRc = sendKmCmdLocked(kmReq, reqLen, kmRsp, 4096u, rspLen);
+    uint32_t keyOff = 0, keyLen = 0;
+    errno_t err = EIO;
+    if (kmRc == 0 && sheng_fp_parse_km_auth_key(kmRsp, rspLen, &keyOff, &keyLen) == 0) {
+        const uint32_t cmdLen = sheng_fp_pack_ta_set_auth_key(
+            static_cast<uint8_t *>(gFp.qseeCmd.va), gFp.qseeCmd.size, kmRsp + keyOff, keyLen);
+        int32_t taSt = -1;
+        if (cmdLen && sendTaCmdLocked(cmdLen, taSt) == 0 && taSt == 0) {
+            gFp.state.auth_key_synced = 1u;
+            err = 0;
+            IOLog("[fingerprint] kernel synced KeyMint HMAC auth key to fpcsheng (%u bytes)\n", keyLen);
+        } else {
+            IOLog("[fingerprint] fpcsheng hw_auth set_key failed ta_status=%d (0x%x)\n",
+                  taSt, static_cast<uint32_t>(taSt));
+        }
+        zeroSensitive(gFp.qseeCmd.va, SHENG_FP_TA_HW_AUTH_KEY_CMD_SIZE);
+    } else {
+        IOLog("[fingerprint] keymaster64 GET_AUTH_TOKEN_KEY failed kmRc=%d rspLen=%u\n", kmRc, rspLen);
+    }
+    zeroSensitive(kmRsp, 4096u);
+    IOFreeData(kmRsp, 4096u);
+    return err;
+}
+
+errno_t sendSensorDeepSleepLocked() {
+    if (!gFp.appController || !gFp.qseeCmd.va) return ENXIO;
+    const uint32_t len = sheng_fp_pack_ta_sensor_deep_sleep(static_cast<uint8_t *>(gFp.qseeCmd.va), gFp.qseeCmd.size);
+    if (!len) return EINVAL;
+    int32_t taSt = -1;
+    const int rc = sendTaCmdLocked(len, taSt);
+    return (rc == 0 && taSt == 0) ? 0 : EIO;
 }
 
 struct FpCtlClient {
@@ -729,6 +832,21 @@ errno_t fpCtlDisconnect(kern_ctl_ref, uint32_t, void *unitinfo) {
 }
 
 errno_t fpCtlGetOpt(kern_ctl_ref, uint32_t, void *, int opt, void *data, size_t *len) {
+    if (opt == UNIXNU_FP_GET_INFO) {
+        if (!len) return EINVAL;
+        if (!data || *len < sizeof(UnixnuFpInfo)) {
+            *len = sizeof(UnixnuFpInfo);
+            return EMSGSIZE;
+        }
+        if (!gFp.cmdLock) return ENXIO;
+        UnixnuFpInfo info{};
+        IOLockLock(gFp.cmdLock);
+        sheng_fp_fill_info(&gFp.state, __atomic_load_n(&gFp.sleeping, __ATOMIC_ACQUIRE), &info);
+        IOLockUnlock(gFp.cmdLock);
+        memcpy(data, &info, sizeof info);
+        *len = sizeof info;
+        return 0;
+    }
     if (opt != SHENG_FP_CTL_GET_STATUS) return ENOPROTOOPT;
     if (!len) return EINVAL;
     if (!data || *len < sizeof(ShengFpCtlStatus)) {
@@ -774,6 +892,51 @@ errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data,
         if (sel != SHENG_FP_TA_SEL_FPC && sel != SHENG_FP_TA_SEL_KM) return EINVAL;
         static_cast<FpCtlClient *>(unitinfo)->taSel = sel;
         return 0;
+    }
+    if (opt == SHENG_FP_CTL_SYNC_AUTH_KEY) return syncAuthKey();
+    if (opt == SHENG_FP_CTL_WAIT_IRQ) {
+        if (!gFp.cmdLock || !gFp.irq.va || !gFp.state.powered) return ENXIO;
+        if (!data || len < sizeof(uint32_t)) return EINVAL;
+        uint32_t timeoutMs = 0;
+        memcpy(&timeoutMs, data, sizeof timeoutMs);
+        if (timeoutMs == 0 || timeoutMs > SHENG_FP_WAIT_IRQ_MAX_MS) return EINVAL;
+        IOLockLock(gFp.cmdLock);
+        const uint32_t startEdges = gFp.state.irq_edges;
+        uint32_t lvl = 0;
+        if (hwIrqRead(&gFp, &lvl) == 0) {
+            if (sheng_fp_observe_irq(&gFp.state, lvl, nowMs())) syncStats();
+            if (lvl != 0 || gFp.state.irq_edges != startEdges) {
+                IOLockUnlock(gFp.cmdLock);
+                return 0;
+            }
+        }
+        IOLockUnlock(gFp.cmdLock);
+        const uint64_t deadline = nowMs() + timeoutMs;
+        int waitChan = 0;
+        for (;;) {
+            if (__atomic_load_n(&gFp.sleeping, __ATOMIC_ACQUIRE) != 0) return ECANCELED;
+            const uint64_t cur = nowMs();
+            if (cur >= deadline) return ETIMEDOUT;
+            const uint64_t rem = deadline - cur;
+            const uint64_t stepMs = rem < 10u ? rem : 10u;
+            struct timespec ts = {0, static_cast<long>(stepMs * 1000000ull)};
+            const int mrc = msleep(&waitChan, nullptr, PCATCH, "sheng_fp_irq", &ts);
+            if (mrc == EINTR || mrc == ERESTART) return EINTR;
+            IOLockLock(gFp.cmdLock);
+            uint32_t curLvl = 0;
+            const bool got = (hwIrqRead(&gFp, &curLvl) == 0) &&
+                (sheng_fp_observe_irq(&gFp.state, curLvl, nowMs()) || curLvl != 0 || gFp.state.irq_edges != startEdges);
+            if (got) syncStats();
+            IOLockUnlock(gFp.cmdLock);
+            if (got) return 0;
+        }
+    }
+    if (opt == SHENG_FP_CTL_DEEP_SLEEP) {
+        if (!gFp.cmdLock) return ENXIO;
+        IOLockLock(gFp.cmdLock);
+        const errno_t rc = sendSensorDeepSleepLocked();
+        IOLockUnlock(gFp.cmdLock);
+        return rc;
     }
     return ENOPROTOOPT;
 }
@@ -856,6 +1019,9 @@ errno_t fpCtlSend(kern_ctl_ref ctlref, uint32_t unit, void *unitinfo, mbuf_t m, 
         err = ENXIO;
     } else if (payloadLen > gFp.qseeCmd.size) {
         err = EMSGSIZE;
+    } else if (sheng_fp_is_bio_init_cmd(rspBuf + SHENG_FP_CTL_RSP_HDR_BYTES, payloadLen)) {
+        // Guard BIO_INIT strictly inside the kernel to prevent exhausting the TA's 8-instance pool.
+        if (ensureBioInitLocked(taStatus) != 0) err = EIO;
     } else {
         memcpy(gFp.qseeCmd.va, rspBuf + SHENG_FP_CTL_RSP_HDR_BYTES, payloadLen);
         if (sendTaCmdLocked(payloadLen, taStatus) == 0) {
@@ -992,6 +1158,10 @@ void fpThread(void *, wait_result_t) {
         IOLog("[fingerprint] ready: %s\n", line);
 
     for (;;) {
+        if (__atomic_load_n(&gFp.sleeping, __ATOMIC_ACQUIRE) != 0) {
+            IOSleep(100);
+            continue;
+        }
         uint32_t lvl = 0;
         bool edge = false;
         uint32_t edges = 0;
@@ -1008,6 +1178,18 @@ void fpThread(void *, wait_result_t) {
 }
 
 }  // namespace
+
+extern "C" void sheng_fp_sleep_quiesce(void) {
+    __atomic_store_n(&gFp.sleeping, 1u, __ATOMIC_RELEASE);
+    if (!gFp.cmdLock) return;
+    IOLockLock(gFp.cmdLock);
+    if (gFp.appController && gFp.qseeCmd.va) (void)sendSensorDeepSleepLocked();
+    IOLockUnlock(gFp.cmdLock);
+}
+
+extern "C" void sheng_fp_sleep_resume(void) {
+    __atomic_store_n(&gFp.sleeping, 0u, __ATOMIC_RELEASE);
+}
 
 extern "C" int sheng_fp_status_text(char *out, size_t cap) {
     return sheng_fp_format_status(&gFp.state, out, cap);
