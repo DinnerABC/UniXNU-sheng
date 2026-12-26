@@ -12,7 +12,7 @@ static struct {
     int cmdLock, sleeping;
 } gFp;
 static uint64_t clockMs;
-static unsigned templates, matched, balance, irq;
+static unsigned templates, matched, balance, irq, returnedId = 7;
 static uint64_t nowMs() { return clockMs; }
 static int hwIrqRead(void *, uint32_t *v) { *v = irq; return 0; }
 static void syncStats() {}
@@ -36,7 +36,7 @@ static int sendTaCmdLocked(uint32_t, int32_t &status)
         }
         if (cmd == SHENG_FP_TA_BIO_IDENTIFY) {
             sheng_fp_put_le32(memory + 48, matched);
-            sheng_fp_put_le32(memory + 56, 7);
+            sheng_fp_put_le32(memory + 56, returnedId);
         }
         if (cmd == SHENG_FP_TA_BIO_END_ENROLL) sheng_fp_put_le32(memory + 16, 8);
     }
@@ -87,6 +87,14 @@ int main()
     req.operation = UnixnuFpIdentify;
     assert(!load() && !capture() && ev.kind == UnixnuFpMatched && ev.fid == 7);
     cancel();
+    returnedId = 0;
+    assert(!load() && !capture() && ev.kind == UnixnuFpMatched && ev.fid == 7);
+    cancel();
+    templates = 2;
+    assert(!load() && capture() == EPROTO);
+    templates = 1;
+    returnedId = 42;
+    assert(!load() && capture() == EPROTO);
     matched = 2;
     assert(!load() && !capture() && ev.kind == UnixnuFpNoMatch && !ev.fid);
     cancel();

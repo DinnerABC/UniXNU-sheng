@@ -10,9 +10,12 @@ struct FpSession {
     uint32_t cursor, total, edges;
     bool checking, enrolling, transfer;
     unsigned rejected;
+    uint32_t count, ids[UNIXNU_FP_MAX_IDS];
 };
 static FpSession session;
 static unsigned legacyClients;
+// No template identifiers, images or authentication data in diagnostics.
+static uint32_t fpLastCommand, fpLastStatus;
 
 static uint8_t *fpBuffer() { return static_cast<uint8_t *>(gFp.qseeCmd.va); }
 
@@ -25,6 +28,8 @@ static int fpCommand(uint32_t target, uint32_t command, uint32_t parameter = 0,
     sheng_fp_put_le32(b + 16, parameter);
     int32_t status = -1;
     int transport = sendTaCmdLocked(size, status);
+    fpLastCommand = (target << 8) | command;
+    fpLastStatus = (uint32_t)(transport ? transport : status);
     if (transport || status < 0)
         IOLog("[fingerprint] op=%u target=%u cmd=%u transport=%d status=0x%x qres=0x%x\n",
               session.request.operation, target, command, transport, (unsigned)status, gFp.state.qsee_res);
@@ -132,11 +137,17 @@ static int beginOperation(UnixnuFpEvent &ev)
     const auto &req = session.request;
     // FPC uses a single device-owner group. No caller-selected GID.
     if (fpBio(20, 1)) return EIO;
-    if (req.operation == UnixnuFpIdentify) return armTouch();
     if (fpBio(8, UNIXNU_FP_MAX_IDS)) return EIO;
     const uint32_t count = sheng_fp_get_le32(fpBuffer() + 16);
     if (count > UNIXNU_FP_MAX_IDS) return EOVERFLOW;
     if (!req.blob_size && count) return EBUSY; // never adopt stale in-memory templates
+    if (req.operation == UnixnuFpIdentify) {
+        if (!count) return ENOENT;
+        session.count = count;
+        for (uint32_t i = 0; i < count; ++i)
+            session.ids[i] = sheng_fp_get_le32(fpBuffer() + 24 + i * 4);
+        return armTouch();
+    }
     if (req.operation == UnixnuFpList) {
         ev.kind = UnixnuFpListed;
         ev.count = count;
@@ -233,7 +244,13 @@ static int stepOperation(UnixnuFpEvent &ev)
     ev.kind = UnixnuFpNoMatch;
     if (matched != 1) return 0;
     ev.fid = sheng_fp_get_le32(fpBuffer() + 56);
-    if (!ev.fid) return EIO;
+    // A successful TA match can omit the optional identifier. Only a unique
+    // owner template makes that result unambiguous. Reject foreign IDs.
+    if (!ev.fid && session.count == 1) ev.fid = session.ids[0];
+    bool known = false;
+    for (uint32_t i = 0; i < session.count; ++i)
+        if (ev.fid && ev.fid == session.ids[i]) known = true;
+    if (!known) return EPROTO;
     ev.kind = UnixnuFpMatched;
     if (!fpBio(SHENG_FP_TA_BIO_IDENTIFY_UPDATE) && sheng_fp_get_le32(fpBuffer() + 16) == 1)
         return publishChange(ev);
