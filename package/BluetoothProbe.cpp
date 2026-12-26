@@ -481,6 +481,10 @@ void sleepResumeOnWorker() {
 IONotifier *gBtSleepNotifier;
 IOReturn btSleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t);
 #endif
+extern "C" int sheng_pen_ble_adv_target(uint8_t mac_le[6], uint32_t *profile_idx) __attribute__((weak_import));
+static int shengStylusAdvTarget(void *, uint8_t mac_le[6], uint32_t *profile_idx) {
+    return &sheng_pen_ble_adv_target ? sheng_pen_ble_adv_target(mac_le, profile_idx) : 0;
+}
 void worker(void *,wait_result_t) {
     thread_set_thread_name(current_thread(),"bluetooth");
     struct qbt_platform ops={nullptr,allocate,release,nowNs,writeUart,drained,setRate,flow,clockVote,pump,waitUntil,nativeRx,firmware,firmwarePut,log,nullptr};
@@ -491,6 +495,7 @@ void worker(void *,wait_result_t) {
         else printf("[bluetooth hci] allocation failed\n");
     }
     bt.core=qbt_create(&ops);if(!bt.core){native_bluetooth_stats[0]=3;return;}
+    qbt_set_stylus_adv_target_fn(bt.core, shengStylusAdvTarget, nullptr);
     struct qbt_transport_ops transport={nullptr,wake,requestPower};
     int e=qbt_transport_init(&transport);if(e){native_bluetooth_stats[0]=3;return;}
     while(native_gpu_addon_stage<1)waitUntil(nullptr,nowNs(nullptr)+10000000ULL);
