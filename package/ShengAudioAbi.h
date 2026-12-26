@@ -21,6 +21,8 @@
 #define SHENG_AUDIO_IN_CHANNELS 1u
 #define SHENG_AUDIO_PERIOD_FRAMES 480u        /* 10 ms */
 #define SHENG_AUDIO_RING_FRAMES 65536u        /* 1.37 s: room for the 300 ms lead and the audio server's late IO cycles */
+#define SHENG_AUDIO_MACOS_DEFAULT_LEAD_FRAMES (300u * (SHENG_AUDIO_RATE / 1000u))
+#define SHENG_AUDIO_MACOS_DEFAULT_IN_LEAD_FRAMES (40u * (SHENG_AUDIO_RATE / 1000u))
 
 enum {ShengAudioMemoryControl = 0, ShengAudioMemoryOutput = 1, ShengAudioMemoryInput = 2};
 enum {ShengAudioStartOutput = 0, ShengAudioStopOutput = 1, ShengAudioStartInput = 2, ShengAudioStopInput = 3};

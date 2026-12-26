@@ -6,6 +6,7 @@
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <TargetConditionals.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
@@ -70,18 +71,35 @@ static int mapType(uint32_t type, void **out) {
     return 0;
 }
 static int gConnecting, gInitialized;
-static void notifyDeviceTiming(void) {
+static IONotificationPortRef gNotifyPort;
+static io_iterator_t gMatchIter;
+static dispatch_queue_t gNotifyQueue;
+static UInt32 gReportedOutSafety, gReportedInSafety, gReportedOutLat, gReportedInLat, gReportedZeroPeriod;
+static int gTimingReported;
+enum {kConfigChangeTiming = 1};
+
+static UInt32 outputLatencyFrames(void);
+static UInt32 outputSafetyOffsetFrames(void);
+static UInt32 inputLatencyFrames(void);
+static UInt32 inputSafetyOffsetFrames(void);
+
+static void notifyDeviceTimingAsync(void) {
     if (!gHost || !gInitialized) return;
-    const AudioObjectPropertyAddress changed[5] = {
-        {kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain},
-        {kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain},
-        {kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain},
-        {kAudioDevicePropertyLatency, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain},
-        {kAudioDevicePropertyZeroTimeStampPeriod, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
-    };
-    gHost->PropertiesChanged(gHost, kDevice, 5, changed);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (!gHost) return;
+        const AudioObjectPropertyAddress changed[5] = {
+            {kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain},
+            {kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain},
+            {kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain},
+            {kAudioDevicePropertyLatency, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain},
+            {kAudioDevicePropertyZeroTimeStampPeriod, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+        };
+        gHost->RequestDeviceConfigurationChange(gHost, kDevice, kConfigChangeTiming, NULL);
+        gHost->PropertiesChanged(gHost, kDevice, 5, changed);
+    });
 }
-static int connectService(void) {
+static int connectServiceLocked(int *timingChangedOut) {
+    if (timingChangedOut) *timingChangedOut = 0;
     if (gControl) {
         __atomic_store_n(&gControl->effects_mode, 0, __ATOMIC_RELEASE);
         syncMutedState();
@@ -108,9 +126,58 @@ static int connectService(void) {
     syncMutedState();
     gHostTicksPerFrame = (Float64)c->ticks_per_frame_q32 / 4294967296.0;
     setHostClock();
+    ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
+    diag->loads += 1;
+    diag->volume_milli = (UInt32)(gVolume * 1000.0f);
+    const UInt32 outSafety = outputSafetyOffsetFrames(), inSafety = inputSafetyOffsetFrames();
+    const UInt32 outLat = outputLatencyFrames(), inLat = inputLatencyFrames();
+    if (timingChangedOut && gTimingReported &&
+        (outSafety != gReportedOutSafety || inSafety != gReportedInSafety ||
+         outLat != gReportedOutLat || inLat != gReportedInLat || gZeroPeriod != gReportedZeroPeriod)) {
+        *timingChangedOut = 1;
+    }
     gConnecting = 0;
-    notifyDeviceTiming();
     return 0;
+}
+static int connectService(void) {
+    int timingChanged = 0;
+    pthread_mutex_lock(&gLock);
+    const int rc = connectServiceLocked(&timingChanged);
+    pthread_mutex_unlock(&gLock);
+    if (rc == 0 && timingChanged) notifyDeviceTimingAsync();
+    return rc;
+}
+static void serviceMatchedCallback(void *refcon, io_iterator_t iterator) {
+    (void)refcon;
+    io_service_t svc;
+    int saw = 0;
+    while ((svc = IOIteratorNext(iterator)) != 0) {
+        IOObjectRelease(svc);
+        saw = 1;
+    }
+    if (!saw) return;
+    int timingChanged = 0;
+    pthread_mutex_lock(&gLock);
+    const int rc = connectServiceLocked(&timingChanged);
+    pthread_mutex_unlock(&gLock);
+    if (rc == 0) {
+        os_log_error(OS_LOG_DEFAULT, "ShengAudio: late-connected via IOKit match (timingChanged=%d)", timingChanged);
+        if (timingChanged) notifyDeviceTimingAsync();
+    }
+}
+static void watchKernelService(void) {
+    if (gNotifyPort) return;
+    gNotifyQueue = dispatch_queue_create("org.unixnu.sheng.audio.match", DISPATCH_QUEUE_SERIAL);
+    if (!gNotifyQueue) return;
+    gNotifyPort = IONotificationPortCreate(kIOMainPortDefault);
+    if (!gNotifyPort) return;
+    IONotificationPortSetDispatchQueue(gNotifyPort, gNotifyQueue);
+    CFMutableDictionaryRef matching = IOServiceMatching(SHENG_AUDIO_CLASS);
+    if (!matching) return;
+    if (IOServiceAddMatchingNotification(gNotifyPort, kIOMatchedNotification, matching,
+                                         serviceMatchedCallback, NULL, &gMatchIter) == KERN_SUCCESS) {
+        serviceMatchedCallback(NULL, gMatchIter);
+    }
 }
 static kern_return_t call(uint32_t selector) {return gConnect ? IOConnectCallScalarMethod(gConnect, selector, NULL, 0, NULL, NULL) : KERN_FAILURE;}
 
@@ -176,7 +243,7 @@ static UInt32 outputLatencyFrames(void) {
 }
 static UInt32 outputSafetyOffsetFrames(void) {
 #if TARGET_OS_OSX
-    return gControl && gControl->lead_frames ? gControl->lead_frames : 3 * periodFrames();
+    return gControl && gControl->lead_frames ? gControl->lead_frames : SHENG_AUDIO_MACOS_DEFAULT_LEAD_FRAMES;
 #else
     return latencyFrames() + 2 * periodFrames();
 #endif
@@ -190,7 +257,7 @@ static UInt32 inputLatencyFrames(void) {
 }
 static UInt32 inputSafetyOffsetFrames(void) {
 #if TARGET_OS_OSX
-    return gControl && gControl->in_lead_frames ? gControl->in_lead_frames : periodFrames();
+    return gControl && gControl->in_lead_frames ? gControl->in_lead_frames : SHENG_AUDIO_MACOS_DEFAULT_IN_LEAD_FRAMES;
 #else
     return SHENG_AUDIO_MIC_SAFETY_FRAMES;
 #endif
@@ -232,16 +299,10 @@ static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
     (void)d;
     gHost = host;
     // Retired generic effects never restore the legacy ShengEffectsMode preference.
-    pthread_mutex_lock(&gLock);
     const int connected = connectService();
-    pthread_mutex_unlock(&gLock);
     os_log_error(OS_LOG_DEFAULT, "ShengAudio: loaded, service %{public}s", connected ? "not connected" : "connected");
-    if (gControl) {
-        ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
-        diag->loads += 1;
-        diag->volume_milli = (UInt32)(gVolume * 1000.0f);
-    }
     gInitialized = 1;
+    if (connected != 0) watchKernelService();
     return 0;
 }
 static OSStatus CreateDevice(AudioServerPlugInDriverRef d, CFDictionaryRef desc, const AudioServerPlugInClientInfo *c, AudioObjectID *o) {(void)d; (void)desc; (void)c; (void)o; return kAudioHardwareUnsupportedOperationError;}
@@ -451,19 +512,31 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioDevicePropertyDeviceIsRunning: REPLY(UInt32, gIoUsers > 0);
         case kAudioDevicePropertyDeviceCanBeDefaultDevice: REPLY(UInt32, 1);
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: REPLY(UInt32, 1);
-        case kAudioDevicePropertyLatency:
+        case kAudioDevicePropertyLatency: {
             if (!gControl) (void)connectService();
-            REPLY(UInt32, a->mScope == kAudioObjectPropertyScopeInput ? inputLatencyFrames() : outputLatencyFrames());
+            const UInt32 lat = a->mScope == kAudioObjectPropertyScopeInput ? inputLatencyFrames() : outputLatencyFrames();
+            if (a->mScope == kAudioObjectPropertyScopeInput) gReportedInLat = lat;
+            else gReportedOutLat = lat;
+            gTimingReported = 1;
+            REPLY(UInt32, lat);
+        }
         // SafetyOffset is the ring-buffer lead/lag margin the audio server needs around the shared timeline; input and output
         // scopes are reported separately so DAWs do not double-count output ring lead as both latency and safety offset.
-        case kAudioDevicePropertySafetyOffset:
+        case kAudioDevicePropertySafetyOffset: {
             if (!gControl) (void)connectService();
-            REPLY(UInt32, a->mScope == kAudioObjectPropertyScopeInput ? inputSafetyOffsetFrames() : outputSafetyOffsetFrames());
+            const UInt32 safe = a->mScope == kAudioObjectPropertyScopeInput ? inputSafetyOffsetFrames() : outputSafetyOffsetFrames();
+            if (a->mScope == kAudioObjectPropertyScopeInput) gReportedInSafety = safe;
+            else gReportedOutSafety = safe;
+            gTimingReported = 1;
+            REPLY(UInt32, safe);
+        }
         case kAudioDevicePropertyNominalSampleRate: REPLY(Float64, kRate);
         case kAudioDevicePropertyAvailableNominalSampleRates: REPLY(AudioValueRange, ((AudioValueRange){kRate, kRate}));
         case kAudioDevicePropertyIsHidden: REPLY(UInt32, 0);
         case kAudioDevicePropertyZeroTimeStampPeriod:
             if (!gControl) (void)connectService();
+            gReportedZeroPeriod = gZeroPeriod;
+            gTimingReported = 1;
             REPLY(UInt32, gZeroPeriod);
         case kAudioDevicePropertyClockIsStable: REPLY(UInt32, 1);
         // Raw: the zero time stamps are exact (one host clock), so smoothing only delays the audio server's view of them.
@@ -731,8 +804,9 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
     if (o != kDevice) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gLock);
     OSStatus r = 0;
+    int timingChanged = 0;
     if (gIoUsers == 0) {
-        if (connectService()) r = kAudioHardwareNotRunningError;
+        if (connectServiceLocked(&timingChanged)) r = kAudioHardwareNotRunningError;
         else if (!gControl) r = kAudioHardwareNotRunningError;
         else {
             setHostClock();   // again: the shared page may have been read back from disk since
@@ -747,6 +821,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
     }
     if (!r) gIoUsers++;
     pthread_mutex_unlock(&gLock);
+    if (!r && timingChanged) notifyDeviceTimingAsync();
     return r;
 }
 static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client) {
