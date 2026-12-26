@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Exercise the actual session implementation with a deterministic command transport.
 #include <cassert>
+#define IOLog(...) ((void)0)
 #include <cerrno>
 #include "../ShengFingerprint.h"
 struct FpCtlClient { bool legacy; };
@@ -64,7 +65,12 @@ int main()
     clockMs += 1001;
     assert(next() == ETIMEDOUT && !session.owner);
     irq = 1;
-    assert(!open() && !next() && !next() && ev.kind == UnixnuFpEnrolled && ev.fid == 8);
+    auto capture = [&]{
+        assert(!next() && session.phase == Capture);
+        clockMs += 60;
+        return next();
+    };
+    assert(!open() && !next() && !capture() && ev.kind == UnixnuFpEnrolled && ev.fid == 8);
     assert(!dispatchSession(&a, UNIXNU_FP_EXPORT, &chunk) && chunk.length == 4064);
     assert(!dispatchSession(&a, UNIXNU_FP_EXPORT, &chunk) && chunk.length == 6 && !balance);
     cancel();
@@ -77,12 +83,12 @@ int main()
         assert(!open() && !dispatchSession(&a, UNIXNU_FP_IMPORT, &chunk));
         return next();
     };
-    assert(!load() && next() == EEXIST);
+    assert(!load() && capture() == EEXIST);
     req.operation = UnixnuFpIdentify;
-    assert(!load() && !next() && ev.kind == UnixnuFpMatched && ev.fid == 7);
+    assert(!load() && !capture() && ev.kind == UnixnuFpMatched && ev.fid == 7);
     cancel();
-    matched = 0;
-    assert(!load() && !next() && ev.kind == UnixnuFpNoMatch && !ev.fid);
+    matched = 2;
+    assert(!load() && !capture() && ev.kind == UnixnuFpNoMatch && !ev.fid);
     cancel();
     req.operation = UnixnuFpDelete;
     req.fid = 8;

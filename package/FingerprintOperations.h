@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Included by FingerprintProbe.cpp. Every operation below runs under cmdLock.
 // No client buffer survives a control callback. Only encrypted DB chunks cross the ABI.
-enum FpPhase { Import, Begin, Touch, Lift, Settle, Export, Done };
+enum FpPhase { Import, Begin, Touch, Capture, Lift, Settle, Export, Done };
 struct FpSession {
     FpCtlClient *owner;
     UnixnuFpRequest request;
@@ -9,6 +9,7 @@ struct FpSession {
     uint64_t deadline, next;
     uint32_t cursor, total, edges;
     bool checking, enrolling, transfer;
+    unsigned rejected;
 };
 static FpSession session;
 static unsigned legacyClients;
@@ -23,7 +24,11 @@ static int fpCommand(uint32_t target, uint32_t command, uint32_t parameter = 0,
     if (!size) return EIO;
     sheng_fp_put_le32(b + 16, parameter);
     int32_t status = -1;
-    if (sendTaCmdLocked(size, status)) return EIO;
+    int transport = sendTaCmdLocked(size, status);
+    if (transport || status < 0)
+        IOLog("[fingerprint] op=%u target=%u cmd=%u transport=%d status=0x%x qres=0x%x\n",
+              session.request.operation, target, command, transport, (unsigned)status, gFp.state.qsee_res);
+    if (transport) return EIO;
     if (result) *result = status;
     return !result && status ? EIO : 0;
 }
@@ -38,6 +43,9 @@ static int finishTransfer()
 static void closeSession()
 {
     (void)finishTransfer();
+    // Release an unfinished TA enrollment without committing a new owner file.
+    if (session.enrolling && !gFp.state.qsee_err)
+        (void)fpCommand(SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_END_ENROLL);
     session = {};
 }
 
@@ -102,8 +110,11 @@ static int armTouch()
     if (!session.enrolling) {
         if (fpBio(SHENG_FP_TA_BIO_BEGIN_IDENTIFY)) return EIO;
     }
-    session.edges = gFp.state.irq_edges;
     if (fpCommand(SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_WAKEUP_SETUP)) return EIO;
+    uint32_t level = 0;
+    if (hwIrqRead(&gFp, &level)) return EIO;
+    if (sheng_fp_observe_irq(&gFp.state, level, nowMs())) syncStats();
+    session.edges = gFp.state.irq_edges;
     session.phase = Touch;
     session.deadline = nowMs() + session.request.timeout_ms;
     return 0;
@@ -120,7 +131,9 @@ static int beginOperation(UnixnuFpEvent &ev)
 {
     const auto &req = session.request;
     // FPC uses a single device-owner group. No caller-selected GID.
-    if (fpBio(20, 1) || fpBio(8, UNIXNU_FP_MAX_IDS)) return EIO;
+    if (fpBio(20, 1)) return EIO;
+    if (req.operation == UnixnuFpIdentify) return armTouch();
+    if (fpBio(8, UNIXNU_FP_MAX_IDS)) return EIO;
     const uint32_t count = sheng_fp_get_le32(fpBuffer() + 16);
     if (count > UNIXNU_FP_MAX_IDS) return EOVERFLOW;
     if (!req.blob_size && count) return EBUSY; // never adopt stale in-memory templates
@@ -157,27 +170,39 @@ static int stepOperation(UnixnuFpEvent &ev)
         if (fpCommand(SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_CHECK_LOST, 0, &status)
             || (status != 0 && status != 1)) return EIO;
         if (status == 1) {
-            ev.kind = UnixnuFpLifted;
+            bool retry = session.request.operation == UnixnuFpIdentify || session.checking;
+            if (!retry) ev.kind = UnixnuFpLifted;
             session.phase = Settle;
             session.next = nowMs() + 150;
-            session.deadline = nowMs() + session.request.timeout_ms;
+            if (!retry) session.deadline = nowMs() + session.request.timeout_ms;
         }
         return 0;
     }
     if (session.phase == Settle) {
         if (nowMs() < session.next) return 0;
-        return session.enrolling ? armTouch() : beginEnrollment();
+        const bool identify = session.request.operation == UnixnuFpIdentify || session.checking;
+        const uint64_t deadline = session.deadline;
+        int rc = session.enrolling || identify ? armTouch() : beginEnrollment();
+        if (identify) session.deadline = deadline;
+        return rc;
     }
-    if (session.phase != Touch) return EINVAL;
-    uint32_t level = 0;
-    if (hwIrqRead(&gFp, &level)) return EIO;
-    if (sheng_fp_observe_irq(&gFp.state, level, nowMs())) syncStats();
-    if (!level && session.edges == gFp.state.irq_edges) return 0;
+    if (session.phase == Touch) {
+        uint32_t level = 0;
+        if (hwIrqRead(&gFp, &level)) return EIO;
+        if (sheng_fp_observe_irq(&gFp.state, level, nowMs())) syncStats();
+        if (!level && session.edges == gFp.state.irq_edges) return 0;
+        // Allow the finger to settle without sleeping under the command lock.
+        session.phase = Capture;
+        session.next = nowMs() + 60;
+        return 0;
+    }
+    if (session.phase != Capture) return EINVAL;
+    if (nowMs() < session.next) return 0;
     if (fpCommand(SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_CAPTURE_IMAGE, 0, &status)) return EIO;
     session.phase = Lift;
-    session.deadline = nowMs() + session.request.timeout_ms;
+    if (session.enrolling) session.deadline = nowMs() + session.request.timeout_ms;
     if (status) {
-        if (!session.enrolling) return EAGAIN;
+        if (!session.enrolling) return ++session.rejected >= 3 ? EAGAIN : 0;
         ev.kind = UnixnuFpRetry;
         return 0;
     }
@@ -186,24 +211,27 @@ static int stepOperation(UnixnuFpEvent &ev)
         ev.remaining = sheng_fp_get_le32(fpBuffer() + 16);
         ev.kind = UnixnuFpProgress;
         if (status || ev.remaining) return 0;
+        session.enrolling = false;
         if (fpBio(SHENG_FP_TA_BIO_END_ENROLL)) return EIO;
         ev.fid = sheng_fp_get_le32(fpBuffer() + 16);
         if (!ev.fid) return EIO;
         ev.kind = UnixnuFpEnrolled;
         return publishChange(ev);
     }
-    if (fpBio(SHENG_FP_TA_BIO_IDENTIFY)) return EIO;
+    if (fpBio(SHENG_FP_TA_BIO_IDENTIFY, 0, &status)) return EIO;
+    if ((uint32_t)status == 0xf11fc064u && ++session.rejected < 3) return 0;
+    if (status) return EIO;
     uint32_t matched = sheng_fp_get_le32(fpBuffer() + 48);
-    if (matched > 1) return EIO;
+    if (matched > 2) return EIO;
     if (session.checking) {
-        if (matched) return EEXIST;
+        if (matched == 1) return EEXIST;
         session.checking = false;
         ev.kind = UnixnuFpRetry;
         return 0;
     }
     session.phase = Done;
     ev.kind = UnixnuFpNoMatch;
-    if (!matched) return 0;
+    if (matched != 1) return 0;
     ev.fid = sheng_fp_get_le32(fpBuffer() + 56);
     if (!ev.fid) return EIO;
     ev.kind = UnixnuFpMatched;
