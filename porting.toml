@@ -448,6 +448,11 @@ next_action = ["Record frame timing, pixel format and presentation evidence for 
 [[area.evidence]]
 kind = "source"
 reference = "scripts/build-gop-legacy-display-27.py"
+result = "The shared board archive includes FingerprintABI.h in its input digest. No display driver settings change."
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/build-gop-legacy-display-27.py"
 result = "The added xHCI interrupter define affects only the generated USB header. The display objects and bindings are built as before."
 
 [[area.evidence]]
@@ -707,7 +712,7 @@ next_action = ["Attach contact and orientation observations when firmware or geo
 [[area.evidence]]
 kind = "source"
 reference = "package/FingerprintABI.h"
-result = "GET_INFO reports managed initialization, key synchronization, sleep and bounded touch waits. The existing 112-byte status and raw commands retain their original identifiers."
+result = "GET_INFO reports managed initialization, key synchronization, sleep and bounded touch waits. Delayed optional key firmware does not repeat BIO_INIT. The existing 112-byte status and raw commands retain their original identifiers."
 
 [[area.evidence]]
 kind = "source"
@@ -837,6 +842,11 @@ findings = ["Without MiAuth, the WN8012 keyboard cover retries 0x24 eight times 
 completion = ["Keys, consumer keys and the touchpad reach iPadOS, with touchpad gestures from SmartCoverServiceFilter.", "Folding the cover behind the tablet or closing it releases input and shows the on-screen keyboard; attaching and detaching create and remove the device."]
 limits = ["The pointer hitches about once a second while moving; the cause is not known.", "The tablet accelerometer is not available, so only the hall sensors gate input, not the hinge angle.", "The mic mute LED is not synchronized, and the backlight is a fixed level.", "Raw pointer motion, buffer reuse, battery synchronization and communication recovery have host coverage; their effect on the reported macOS charging and idle failures is not yet measured on hardware.", "Controller suspend and resume are not implemented."]
 next_action = ["Measure diagonal pointer cadence, charging at boot and keyboard/touchpad response after extended idle with the recovery image.", "Implement controller suspend and resume."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/build-gop-legacy-display-27.py"
+result = "The shared board archive includes FingerprintABI.h in its input digest. No keyboard driver settings change."
 
 [[area.evidence]]
 kind = "source"
@@ -1318,6 +1328,11 @@ next_action = ["Run a sustained transfer and an app installation.", "Test the re
 
 [[area.evidence]]
 kind = "source"
+reference = "scripts/build-gop-legacy-display-27.py"
+result = "The shared board archive includes FingerprintABI.h in its input digest. No usb driver settings change."
+
+[[area.evidence]]
+kind = "source"
 reference = "https://github.com/UniXNU/QcomDwc3/commit/61dec8a73bf578217fca406339cb4948a5466fa8"
 result = "Pinned drivers/QcomDwc3 to 61dec8a73bf578217fca406339cb4948a5466fa8: defers xHCI port/hub power management and U3 suspend handling to the hardware power tree in ArmDTPlatform (armdt_platform_pm_tree) while keeping Linux ucsi.c and ps5169.c alignment intact."
 
@@ -1778,6 +1793,11 @@ findings = ["The macOS source-storage startup registers a PSCI SMC halt/restart 
 completion = ["Declared power controls and battery readings match observations; each claimed sleep/resume transition restores its dependent peripherals."]
 limits = ["Charge current stays at 2 A without fuel gauge and adapter authentication.", "A low-battery shutdown panics in vnode_rele_ext during unmount.", "Per-peripheral controls and battery publication have separate coverage from system suspend.", "The GPU governor changes level several times a second and spends most busy time at 680 MHz; its effect on frame times is not measured."]
 next_action = ["Measure PD/PPS and MiPPS input power, both charge pumps and battery temperature with the physical adapter and cable; compare the matching Linux and macOS captures."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/ShengSleep.cpp"
+result = "The fingerprint sleep hooks quiesce sensor activity and resume the worker after wake or cancelled sleep."
 
 [[area.evidence]]
 kind = "source"
@@ -2346,6 +2366,11 @@ findings = ["prepare-macos-install.py resolves UniXNU through board.toml and use
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/tests/fingerprint_host.c"
+result = "Host assertions cover legacy status size, managed initialization failures and key status. The worker retries missing optional key firmware on a bounded schedule after registration."
 
 [[area.evidence]]
 kind = "source"

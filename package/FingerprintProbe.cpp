@@ -601,6 +601,10 @@ errno_t syncAuthKey() {
     if (!gFp.cmdLock) return ENXIO;
     const errno_t loadError = loadKmTa();
     IOLockLock(gFp.cmdLock);
+    if (__atomic_load_n(&gFp.sleeping, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(gFp.cmdLock);
+        return ECANCELED;
+    }
     const errno_t rc = gFp.state.auth_key_synced ? 0 :
         (loadError ? loadError : syncAuthKeyLocked());
     gFp.state.key_error = rc;
@@ -1152,6 +1156,10 @@ void fpThread(void *, wait_result_t) {
 
     // Bring up the Qualcomm QSEE TrustZone channel (SHMBridge -> clientEnv -> CAppLoader -> fpcsheng.mbn).
     probeQseeChannel();
+    // The modem is available before the data volume containing optional firmware.
+    // Retry only a missing file on this worker. Never repeat BIO_INIT or delay registration.
+    unsigned keyRetries = gFp.state.key_error == ENOENT ? 12u : 0u;
+    uint64_t nextKeyAttempt = nowMs() + 1000u;
     fpCtlRegister();
     char line[256];
     if (sheng_fp_format_status(&gFp.state, line, sizeof line) > 0)
@@ -1166,6 +1174,7 @@ void fpThread(void *, wait_result_t) {
         bool edge = false;
         uint32_t edges = 0;
         if (gFp.cmdLock) IOLockLock(gFp.cmdLock);
+        if (gFp.state.key_error != ENOENT || gFp.state.auth_key_synced) keyRetries = 0;
         if (hwIrqRead(&gFp, &lvl) == 0 && sheng_fp_observe_irq(&gFp.state, lvl, nowMs())) {
             syncStats();
             edge = true;
@@ -1173,6 +1182,11 @@ void fpThread(void *, wait_result_t) {
         }
         if (gFp.cmdLock) IOLockUnlock(gFp.cmdLock);
         if (edge) IOLog("[fingerprint] irq edge=%u\n", edges);
+        if (keyRetries && nowMs() >= nextKeyAttempt) {
+            --keyRetries;
+            if (syncAuthKey() != ENOENT) keyRetries = 0;
+            nextKeyAttempt = nowMs() + 5000u;
+        }
         IOSleep(50);
     }
 }
