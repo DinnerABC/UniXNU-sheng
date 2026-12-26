@@ -64,4 +64,33 @@ typedef struct {
 
 typedef char UnixnuFpInfoSizeCheck[sizeof(UnixnuFpInfo) == 32 ? 1 : -1];
 typedef char UnixnuFpV1SizeCheck[sizeof(UnixnuFpStatusV1) == 112 ? 1 : -1];
+
+/* Operation channel. Each privileged socket owns at most one operation.
+ * Import encrypted bytes, consume events, export any updated blob, then
+ * cancel or close. No templates, images or hardware handles in events. */
+#define UNIXNU_FP_CAP_IDENTIFY (1u << 4)
+#define UNIXNU_FP_CAP_ENROLL   (1u << 5)
+#define UNIXNU_FP_CAP_MANAGE   (1u << 6)
+#define UNIXNU_FP_OPEN   9
+#define UNIXNU_FP_CANCEL 10
+#define UNIXNU_FP_IMPORT 11
+#define UNIXNU_FP_NEXT   12
+#define UNIXNU_FP_EXPORT 13
+#define UNIXNU_FP_MAX_BLOB (8u * 1024u * 1024u)
+#define UNIXNU_FP_MAX_IDS 16u
+
+enum { UnixnuFpIdentify = 1, UnixnuFpEnroll, UnixnuFpList, UnixnuFpDelete };
+enum { UnixnuFpWaiting, UnixnuFpProgress, UnixnuFpRetry, UnixnuFpLifted,
+       UnixnuFpMatched, UnixnuFpNoMatch, UnixnuFpEnrolled, UnixnuFpListed, UnixnuFpDeleted };
+typedef struct {
+    uint32_t operation, timeout_ms, fid, blob_size;
+} UnixnuFpRequest;
+typedef struct {
+    uint32_t kind, fid, remaining, blob_size, count;
+    uint32_t ids[UNIXNU_FP_MAX_IDS];
+} UnixnuFpEvent;
+typedef struct {
+    uint32_t offset, length;
+    uint8_t bytes[4064];
+} UnixnuFpChunk;
 #endif

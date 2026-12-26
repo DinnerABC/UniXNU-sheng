@@ -247,6 +247,22 @@ int main(void) {
         assert(info.init_state == UnixnuFpReady && !info.init_error && !info.key_error);
         assert(info.state == (UNIXNU_FP_STATE_POWERED | UNIXNU_FP_STATE_KEY_READY));
     }
+    {
+        UnixnuFpRequest request = {UnixnuFpIdentify, 10000, 0, 0};
+        assert(!unixnu_fp_valid_request(&request));
+        request.blob_size = UNIXNU_FP_MAX_BLOB;
+        assert(unixnu_fp_valid_request(&request));
+        ++request.blob_size;
+        assert(!unixnu_fp_valid_request(&request));
+        request.blob_size = 8;
+        request.operation = UnixnuFpDelete;
+        assert(!unixnu_fp_valid_request(&request));
+        request.fid = 7;
+        assert(unixnu_fp_valid_request(&request));
+        request.timeout_ms = 30001;
+        assert(!unixnu_fp_valid_request(&request));
+        assert(sizeof(UnixnuFpEvent) == 84 && sizeof(UnixnuFpChunk) == 4072);
+    }
     printf("fingerprint host tests: FPC1020 stock parameters, power/reset sequence, rollback, IRQ debounce, fpcsheng QSEE codec, kernel BIO_INIT guard, KeyMint auth key sync, and kern_ctl framing verified\n");
     return 0;
 }

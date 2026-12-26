@@ -346,7 +346,8 @@ static inline void sheng_fp_fill_info(const ShengFpState *st, uint32_t sleeping,
     out->version = UNIXNU_FP_INFO_VERSION;
     out->size = sizeof(*out);
     out->capabilities = UNIXNU_FP_CAP_MANAGED_INIT | UNIXNU_FP_CAP_KEY_SYNC |
-                        UNIXNU_FP_CAP_WAIT_TOUCH | UNIXNU_FP_CAP_SLEEP;
+                        UNIXNU_FP_CAP_WAIT_TOUCH | UNIXNU_FP_CAP_SLEEP |
+                        UNIXNU_FP_CAP_IDENTIFY | UNIXNU_FP_CAP_ENROLL | UNIXNU_FP_CAP_MANAGE;
     if (st->powered) out->state |= UNIXNU_FP_STATE_POWERED;
     if (st->auth_key_synced) out->state |= UNIXNU_FP_STATE_KEY_READY;
     if (sleeping) out->state |= UNIXNU_FP_STATE_SLEEPING;
@@ -508,4 +509,13 @@ static inline int sheng_fp_format_status(const ShengFpState *st, char *buf, size
                     st->qsee_stage, st->qsee_ta_obj, st->qsee_fw_bytes, st->qsee_err, st->qsee_res);
 }
 
+
+static inline int unixnu_fp_valid_request(const UnixnuFpRequest *r)
+{
+    return r && r->operation >= UnixnuFpIdentify && r->operation <= UnixnuFpDelete &&
+           r->timeout_ms && r->timeout_ms <= SHENG_FP_WAIT_IRQ_MAX_MS &&
+           (r->operation == UnixnuFpDelete ? r->fid != 0 : r->fid == 0) &&
+           r->blob_size <= UNIXNU_FP_MAX_BLOB &&
+           (r->blob_size || r->operation == UnixnuFpEnroll || r->operation == UnixnuFpList);
+}
 #endif

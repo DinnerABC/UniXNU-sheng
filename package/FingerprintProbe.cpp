@@ -681,6 +681,7 @@ errno_t sendSensorDeepSleepLocked() {
 }
 
 struct FpCtlClient {
+    bool legacy;
     uint32_t taSel;
 };
 
@@ -822,20 +823,43 @@ int sendKmCmdLocked(const uint8_t *req, uint32_t reqBytes, uint8_t *rsp, uint32_
     return 0;
 }
 
+#include "FingerprintOperations.h"
+
 errno_t fpCtlConnect(kern_ctl_ref, sockaddr_ctl *, void **unitinfo) {
     auto *c = static_cast<FpCtlClient *>(IOMallocData(sizeof(FpCtlClient)));
     if (!c) return ENOMEM;
+    c->legacy = false;
     c->taSel = SHENG_FP_TA_SEL_FPC;
     *unitinfo = c;
     return 0;
 }
 
 errno_t fpCtlDisconnect(kern_ctl_ref, uint32_t, void *unitinfo) {
-    if (unitinfo) IOFreeData(unitinfo, sizeof(FpCtlClient));
+    if (unitinfo) {
+        if (gFp.cmdLock) {
+            IOLockLock(gFp.cmdLock);
+            if (session.owner == unitinfo) closeSession();
+            if (static_cast<FpCtlClient *>(unitinfo)->legacy) --legacyClients;
+            IOLockUnlock(gFp.cmdLock);
+        }
+        IOFreeData(unitinfo, sizeof(FpCtlClient));
+    }
     return 0;
 }
 
-errno_t fpCtlGetOpt(kern_ctl_ref, uint32_t, void *, int opt, void *data, size_t *len) {
+errno_t fpCtlGetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data, size_t *len) {
+    if (opt == UNIXNU_FP_NEXT || opt == UNIXNU_FP_EXPORT) {
+        const size_t size = opt == UNIXNU_FP_NEXT ? sizeof(UnixnuFpEvent) : sizeof(UnixnuFpChunk);
+        if (!len) return EINVAL;
+        if (!data || *len < size) { *len = size; return EMSGSIZE; }
+        *len = size;
+        for (unsigned i = 0; ; ++i) {
+            int rc = dispatchSession(unitinfo, opt, data);
+            if (rc || opt != UNIXNU_FP_NEXT || static_cast<UnixnuFpEvent *>(data)->kind ||
+                i == 20) return rc;
+            IOSleep(10);
+        }
+    }
     if (opt == UNIXNU_FP_GET_INFO) {
         if (!len) return EINVAL;
         if (!data || *len < sizeof(UnixnuFpInfo)) {
@@ -870,6 +894,14 @@ errno_t fpCtlGetOpt(kern_ctl_ref, uint32_t, void *, int opt, void *data, size_t 
 }
 
 errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data, size_t len) {
+    if (opt == UNIXNU_FP_OPEN || opt == UNIXNU_FP_IMPORT || opt == UNIXNU_FP_CANCEL) {
+        const size_t size = opt == UNIXNU_FP_OPEN ? sizeof(UnixnuFpRequest) :
+            (opt == UNIXNU_FP_IMPORT ? sizeof(UnixnuFpChunk) : 0);
+        if (len != size || (size && !data)) return EINVAL;
+        return dispatchSession(unitinfo, opt, data);
+    }
+    if (opt >= SHENG_FP_CTL_RESET && opt <= SHENG_FP_CTL_DEEP_SLEEP && !claimLegacy(unitinfo))
+        return EBUSY;
     if (opt == SHENG_FP_CTL_RESET) {
         if (!gFp.cmdLock) return ENXIO;
         IOLockLock(gFp.cmdLock);
@@ -946,6 +978,7 @@ errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data,
 }
 
 errno_t fpCtlSend(kern_ctl_ref ctlref, uint32_t unit, void *unitinfo, mbuf_t m, int) {
+    if (!claimLegacy(unitinfo)) { mbuf_freem(m); return EBUSY; }
     const uint32_t taSel = unitinfo ? static_cast<FpCtlClient *>(unitinfo)->taSel : SHENG_FP_TA_SEL_FPC;
     const size_t totalLen = mbuf_pkthdr_len(m);
     uint8_t hdr[SHENG_FP_CTL_REQ_HDR_BYTES] = {};
@@ -1174,6 +1207,7 @@ void fpThread(void *, wait_result_t) {
         bool edge = false;
         uint32_t edges = 0;
         if (gFp.cmdLock) IOLockLock(gFp.cmdLock);
+        if (gFp.cmdLock) expireSession();
         if (gFp.state.key_error != ENOENT || gFp.state.auth_key_synced) keyRetries = 0;
         if (hwIrqRead(&gFp, &lvl) == 0 && sheng_fp_observe_irq(&gFp.state, lvl, nowMs())) {
             syncStats();
@@ -1197,6 +1231,7 @@ extern "C" void sheng_fp_sleep_quiesce(void) {
     __atomic_store_n(&gFp.sleeping, 1u, __ATOMIC_RELEASE);
     if (!gFp.cmdLock) return;
     IOLockLock(gFp.cmdLock);
+    closeSession();
     if (gFp.appController && gFp.qseeCmd.va) (void)sendSensorDeepSleepLocked();
     IOLockUnlock(gFp.cmdLock);
 }
