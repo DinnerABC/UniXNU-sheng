@@ -71,6 +71,12 @@ typedef char UnixnuFpV1SizeCheck[sizeof(UnixnuFpStatusV1) == 112 ? 1 : -1];
 #define UNIXNU_FP_CAP_IDENTIFY (1u << 4)
 #define UNIXNU_FP_CAP_ENROLL   (1u << 5)
 #define UNIXNU_FP_CAP_MANAGE   (1u << 6)
+/* Optional enrollment authorization. The privileged storage service supplies
+ * an owner secret and an opaque provider record. Only an empty database may
+ * request initial provisioning. No raw provider commands or tokens. */
+#define UNIXNU_FP_CAP_OWNER_AUTH (1u << 7)
+#define UNIXNU_FP_OPEN_ENROLL 14
+#define UNIXNU_FP_OWNER_RECORD 15
 #define UNIXNU_FP_OPEN   9
 #define UNIXNU_FP_CANCEL 10
 #define UNIXNU_FP_IMPORT 11
@@ -85,6 +91,16 @@ enum { UnixnuFpWaiting, UnixnuFpProgress, UnixnuFpRetry, UnixnuFpLifted,
 typedef struct {
     uint32_t operation, timeout_ms, fid, blob_size;
 } UnixnuFpRequest;
+typedef struct {
+    uint32_t length;
+    uint8_t bytes[128];
+} UnixnuFpOwnerRecord;
+typedef struct {
+    UnixnuFpRequest request;
+    uint8_t secret[32];
+    UnixnuFpOwnerRecord record;
+} UnixnuFpEnrollment;
+typedef char UnixnuFpEnrollSizeCheck[sizeof(UnixnuFpEnrollment) == 180 ? 1 : -1];
 typedef struct {
     uint32_t kind, fid, remaining, blob_size, count;
     uint32_t ids[UNIXNU_FP_MAX_IDS];

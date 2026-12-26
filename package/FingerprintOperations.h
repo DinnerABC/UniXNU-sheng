@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Included by FingerprintProbe.cpp. Every operation below runs under cmdLock.
-// No client buffer survives a control callback. Only encrypted DB chunks cross the ABI.
+// No client buffer survives a control callback. Owner credentials are consumed synchronously.
 enum FpPhase { Import, Begin, Touch, Capture, Lift, Settle, Export, Done };
 struct FpSession {
     FpCtlClient *owner;
+    UnixnuFpOwnerRecord record;
     UnixnuFpRequest request;
     FpPhase phase;
     uint64_t deadline, next;
@@ -38,6 +39,8 @@ static int fpCommand(uint32_t target, uint32_t command, uint32_t parameter = 0,
     return !result && status ? EIO : 0;
 }
 
+#include "FingerprintOwner.h"
+
 static int finishTransfer()
 {
     if (!session.transfer) return 0;
@@ -51,7 +54,7 @@ static void closeSession()
     // Release an unfinished TA enrollment without committing a new owner file.
     if (session.enrolling && !gFp.state.qsee_err)
         (void)fpCommand(SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_END_ENROLL);
-    session = {};
+    zeroSensitive(&session, sizeof session);
 }
 
 static int startTransfer(bool loading, uint32_t size)
@@ -132,41 +135,72 @@ static int beginEnrollment()
     return armTouch();
 }
 
+static int readIds(uint32_t *ids, uint32_t &count)
+{
+    if (fpBio(8, UNIXNU_FP_MAX_IDS)) return EIO;
+    count = sheng_fp_get_le32(fpBuffer() + 16);
+    if (count > UNIXNU_FP_MAX_IDS) return EOVERFLOW;
+    for (uint32_t i = 0; i < count; ++i) {
+        ids[i] = sheng_fp_get_le32(fpBuffer() + 24 + i * 4);
+        if (!ids[i]) return EPROTO;
+        for (uint32_t j = 0; j < i; ++j)
+            if (ids[i] == ids[j]) return EPROTO;
+    }
+    return 0;
+}
+
+// Verify the exact set delta before releasing the new encrypted database.
+static int publishEdit(UnixnuFpEvent &ev)
+{
+    uint32_t count, ids[UNIXNU_FP_MAX_IDS];
+    int rc = readIds(ids, count);
+    if (rc) return rc;
+    const bool adding = ev.kind == UnixnuFpEnrolled;
+    if (adding ? count != session.count + 1 : count + 1 != session.count) return EPROTO;
+    for (uint32_t i = 0; i < session.count; ++i) {
+        bool found = false;
+        for (uint32_t j = 0; j < count; ++j) found |= ids[j] == session.ids[i];
+        if (session.ids[i] == ev.fid ? (adding || found) : !found) return EPROTO;
+    }
+    if (adding) {
+        bool found = false;
+        for (uint32_t i = 0; i < count; ++i) found |= ids[i] == ev.fid;
+        if (!found) return EPROTO;
+    }
+    return publishChange(ev);
+}
+
 static int beginOperation(UnixnuFpEvent &ev)
 {
     const auto &req = session.request;
-    // FPC uses a single device-owner group. No caller-selected GID.
     if (fpBio(20, 1)) return EIO;
-    if (fpBio(8, UNIXNU_FP_MAX_IDS)) return EIO;
-    const uint32_t count = sheng_fp_get_le32(fpBuffer() + 16);
-    if (count > UNIXNU_FP_MAX_IDS) return EOVERFLOW;
-    if (!req.blob_size && count) return EBUSY; // never adopt stale in-memory templates
+    int rc = readIds(session.ids, session.count);
+    if (rc) return rc;
+    const uint32_t count = session.count;
+    if (!req.blob_size && count) return EBUSY;
     if (req.operation == UnixnuFpIdentify) {
         if (!count) return ENOENT;
-        session.count = count;
-        for (uint32_t i = 0; i < count; ++i)
-            session.ids[i] = sheng_fp_get_le32(fpBuffer() + 24 + i * 4);
         return armTouch();
     }
     if (req.operation == UnixnuFpList) {
         ev.kind = UnixnuFpListed;
         ev.count = count;
-        for (uint32_t i = 0; i < count; ++i)
-            ev.ids[i] = sheng_fp_get_le32(fpBuffer() + 24 + 4 * i);
+        memcpy(ev.ids, session.ids, count * sizeof(uint32_t));
         session.phase = Done;
         return 0;
     }
     if (req.operation == UnixnuFpDelete) {
         bool found = false;
         for (uint32_t i = 0; i < count; ++i)
-            if (sheng_fp_get_le32(fpBuffer() + 24 + 4 * i) == req.fid) found = true;
+            if (session.ids[i] == req.fid) found = true;
         if (!found) return ENOENT;
         if (fpBio(SHENG_FP_TA_BIO_DELETE_FP, req.fid)) return EIO;
         ev.kind = UnixnuFpDeleted;
         ev.fid = req.fid;
-        return publishChange(ev);
+        return publishEdit(ev);
     }
     if (req.operation == UnixnuFpEnroll) {
+        if (count >= UNIXNU_FP_MAX_IDS) return ENOSPC;
         if (!count) return beginEnrollment();
         session.checking = true;
     } else if (!count) return ENOENT;
@@ -227,7 +261,7 @@ static int stepOperation(UnixnuFpEvent &ev)
         ev.fid = sheng_fp_get_le32(fpBuffer() + 16);
         if (!ev.fid) return EIO;
         ev.kind = UnixnuFpEnrolled;
-        return publishChange(ev);
+        return publishEdit(ev);
     }
     if (fpBio(SHENG_FP_TA_BIO_IDENTIFY, 0, &status)) return EIO;
     if ((uint32_t)status == 0xf11fc064u && ++session.rejected < 3) return 0;
@@ -260,13 +294,20 @@ static int stepOperation(UnixnuFpEvent &ev)
 static int sessionControl(FpCtlClient *client, int opt, void *data)
 {
     if (!client) return EINVAL;
-    if (opt == UNIXNU_FP_OPEN) {
+    if (opt == UNIXNU_FP_OPEN || opt == UNIXNU_FP_OPEN_ENROLL) {
         if (session.owner || legacyClients > (client->legacy ? 1u : 0u)) return EBUSY;
         UnixnuFpRequest req;
         memcpy(&req, data, sizeof req);
         if (!unixnu_fp_valid_request(&req)) return EINVAL;
         if (gFp.state.bio_state != ShengFpBioReady || !fpBuffer() || gFp.qseeCmd.size < 4096) return ENXIO;
         if (req.operation == UnixnuFpEnroll && !gFp.state.auth_key_synced) return EACCES;
+        if (opt == UNIXNU_FP_OPEN_ENROLL) {
+            if (req.operation != UnixnuFpEnroll) return EINVAL;
+            auto *input = static_cast<UnixnuFpEnrollment *>(data);
+            int rc = FpOwner::authorize(*input, session.record);
+            if (rc) { zeroSensitive(&session.record, sizeof session.record); return rc; }
+            if (input->record.length) zeroSensitive(&session.record, sizeof session.record);
+        }
         session.owner = client;
         session.request = req;
         session.deadline = nowMs() + 30000;
@@ -276,6 +317,13 @@ static int sessionControl(FpCtlClient *client, int opt, void *data)
     }
     if (session.owner != client) return ECANCELED;
     if (opt == UNIXNU_FP_CANCEL) { closeSession(); return 0; }
+    if (opt == UNIXNU_FP_OWNER_RECORD) {
+        if (!session.record.length) return EINVAL;
+        memcpy(data, &session.record, sizeof session.record);
+        zeroSensitive(&session.record, sizeof session.record);
+        return 0;
+    }
+    if (session.record.length) return EINVAL;
     if (opt == UNIXNU_FP_NEXT) {
         auto *ev = static_cast<UnixnuFpEvent *>(data);
         memset(ev, 0, sizeof(*ev));
@@ -298,9 +346,8 @@ static int dispatchSession(void *unit, int opt, void *data)
     expireSession();
     int rc = expired ? ETIMEDOUT : __atomic_load_n(&gFp.sleeping, __ATOMIC_ACQUIRE)
         ? ECANCELED : sessionControl(client, opt, data);
-    if (rc && session.owner == client && opt != UNIXNU_FP_OPEN) closeSession();
-    if (rc && opt == UNIXNU_FP_OPEN && session.owner == client && session.transfer && rc != EBUSY)
-        closeSession();
+    const bool opening = opt == UNIXNU_FP_OPEN || opt == UNIXNU_FP_OPEN_ENROLL;
+    if (rc && session.owner == client && !(opening && rc == EBUSY)) closeSession();
     IOLockUnlock(gFp.cmdLock);
     return rc;
 }

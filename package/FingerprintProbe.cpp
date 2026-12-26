@@ -901,6 +901,8 @@ int sendKmCmdLocked(const uint8_t *req, uint32_t reqBytes, uint8_t *rsp, uint32_
     uint32_t cobSizes[2] = {0, 0};
     const int rc = qseeInvoke(gFp.kmController, QTEE_COMPAT_OP_SEND_REQ, cib, 4, cob, 2, cobSizes,
                               cio, 4, nullptr, 0);
+    zeroSensitive(reqOut, reqBytes);
+    zeroSensitive(rspIn, rspCap);
     IOFreeData(reqOut, reqBytes);
     IOFreeData(rspIn, rspCap);
     if (rc != 0) return rc;
@@ -933,8 +935,9 @@ errno_t fpCtlDisconnect(kern_ctl_ref, uint32_t, void *unitinfo) {
 }
 
 errno_t fpCtlGetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data, size_t *len) {
-    if (opt == UNIXNU_FP_NEXT || opt == UNIXNU_FP_EXPORT) {
-        const size_t size = opt == UNIXNU_FP_NEXT ? sizeof(UnixnuFpEvent) : sizeof(UnixnuFpChunk);
+    if (opt == UNIXNU_FP_NEXT || opt == UNIXNU_FP_EXPORT || opt == UNIXNU_FP_OWNER_RECORD) {
+        const size_t size = opt == UNIXNU_FP_OWNER_RECORD ? sizeof(UnixnuFpOwnerRecord) :
+            opt == UNIXNU_FP_NEXT ? sizeof(UnixnuFpEvent) : sizeof(UnixnuFpChunk);
         if (!len) return EINVAL;
         if (!data || *len < size) { *len = size; return EMSGSIZE; }
         *len = size;
@@ -979,8 +982,9 @@ errno_t fpCtlGetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data,
 }
 
 errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data, size_t len) {
-    if (opt == UNIXNU_FP_OPEN || opt == UNIXNU_FP_IMPORT || opt == UNIXNU_FP_CANCEL) {
-        const size_t size = opt == UNIXNU_FP_OPEN ? sizeof(UnixnuFpRequest) :
+    if (opt == UNIXNU_FP_OPEN_ENROLL || opt == UNIXNU_FP_OPEN || opt == UNIXNU_FP_IMPORT || opt == UNIXNU_FP_CANCEL) {
+        const size_t size = opt == UNIXNU_FP_OPEN_ENROLL ? sizeof(UnixnuFpEnrollment) :
+            opt == UNIXNU_FP_OPEN ? sizeof(UnixnuFpRequest) :
             (opt == UNIXNU_FP_IMPORT ? sizeof(UnixnuFpChunk) : 0);
         if (len != size || (size && !data)) return EINVAL;
         return dispatchSession(unitinfo, opt, data);

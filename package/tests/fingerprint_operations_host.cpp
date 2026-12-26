@@ -12,6 +12,7 @@ static struct {
     int cmdLock, sleeping;
 } gFp;
 static uint64_t clockMs;
+static bool added, ignoreDelete;
 static unsigned templates, matched, balance, irq, returnedId = 7;
 static uint64_t nowMs() { return clockMs; }
 static int hwIrqRead(void *, uint32_t *v) { *v = irq; return 0; }
@@ -32,16 +33,25 @@ static int sendTaCmdLocked(uint32_t, int32_t &status)
     } else if (target == SHENG_FP_TA_TARGET_BIO) {
         if (cmd == 8) {
             sheng_fp_put_le32(memory + 16, templates);
-            sheng_fp_put_le32(memory + 24, 7);
+            sheng_fp_put_le32(memory + 24, added ? 8 : 7);
+            sheng_fp_put_le32(memory + 28, 9);
         }
         if (cmd == SHENG_FP_TA_BIO_IDENTIFY) {
             sheng_fp_put_le32(memory + 48, matched);
             sheng_fp_put_le32(memory + 56, returnedId);
         }
-        if (cmd == SHENG_FP_TA_BIO_END_ENROLL) sheng_fp_put_le32(memory + 16, 8);
+        if (cmd == SHENG_FP_TA_BIO_END_ENROLL) {
+            added = true; ++templates; sheng_fp_put_le32(memory + 16, 8);
+        }
+        if (cmd == SHENG_FP_TA_BIO_DELETE_FP && !ignoreDelete) --templates;
     }
     return 0;
 }
+#include <cstdlib>
+static void *IOMallocData(size_t n) { return malloc(n); }
+static void IOFreeData(void *p, size_t) { free(p); }
+static void zeroSensitive(void *p, size_t n) { memset(p, 0, n); }
+static int sendKmCmdLocked(const uint8_t *, uint32_t, uint8_t *, uint32_t, uint32_t &) { return -1; }
 #include "../FingerprintOperations.h"
 
 int main()
@@ -58,12 +68,29 @@ int main()
     auto cancel = [&]{assert(!dispatchSession(&a, UNIXNU_FP_CANCEL, nullptr));};
     assert(open() == EACCES);
     gFp.state.auth_key_synced = 1;
+    UnixnuFpEnrollment input{};
+    input.request = req;
+    input.request.blob_size = 6;
+    assert(dispatchSession(&a, UNIXNU_FP_OPEN_ENROLL, &input) == EINVAL && !session.owner);
+    input.record.length = 129;
+    assert(dispatchSession(&a, UNIXNU_FP_OPEN_ENROLL, &input) == EINVAL);
+    input.record.length = 32;
+    assert(dispatchSession(&a, UNIXNU_FP_OPEN_ENROLL, &input) == EIO && !session.owner);
+    uint8_t response[64] = {0}, hat[69] = {};
+    uint8_t fields[] = {0xa7,4,7,11,0,12,1,13,2,14,1,15,3,16,0x58,32};
+    memcpy(response + 8, fields, sizeof fields);
+    response[4] = sizeof fields + 32;
+    assert(!FpOwner::parse(response, sizeof response, nullptr, 7, hat));
+    assert(FpOwner::parse(response, sizeof response, nullptr, 8, hat) == EACCES);
+    assert(FpOwner::parse(response, sizeof response - 9, nullptr, 7, hat) == EPROTO);
     assert(!open() && !claimLegacy(&b));
     assert(dispatchSession(&b, UNIXNU_FP_OPEN, &req) == EBUSY);
     assert(dispatchSession(&b, UNIXNU_FP_CANCEL, nullptr) == ECANCELED);
     assert(!next() && !ev.kind);
     clockMs += 1001;
     assert(next() == ETIMEDOUT && !session.owner);
+    // Reload the unchanged owner database after the aborted enrollment.
+    added = false; templates = 0;
     irq = 1;
     auto capture = [&]{
         assert(!next() && session.phase == Capture);
@@ -75,6 +102,7 @@ int main()
     assert(!dispatchSession(&a, UNIXNU_FP_EXPORT, &chunk) && chunk.length == 6 && !balance);
     cancel();
     req.blob_size = 6;
+    added = false;
     templates = matched = 1;
     assert(!open() && dispatchSession(&a, UNIXNU_FP_IMPORT, &chunk) == EINVAL);
     assert(!session.owner && !session.transfer);
@@ -102,6 +130,9 @@ int main()
     req.fid = 8;
     assert(load() == ENOENT);
     req.fid = 7;
+    ignoreDelete = true;
+    assert(load() == EPROTO && !session.owner);
+    ignoreDelete = false;
     assert(!load() && ev.kind == UnixnuFpDeleted && ev.blob_size == 4070);
     cancel();
     assert(claimLegacy(&b) && open() == EBUSY);
