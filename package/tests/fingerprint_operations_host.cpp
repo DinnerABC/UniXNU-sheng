@@ -34,6 +34,7 @@ static int sendTaCmdLocked(uint32_t, int32_t &status)
         return -3;
     }
     status = 0;
+    if (target == SHENG_FP_TA_TARGET_SENSOR && cmd == SHENG_FP_TA_SENSOR_CHECK_LOST) status = 1;
     if (target == SHENG_FP_TA_TARGET_DB) {
         if (cmd == 6) sheng_fp_put_le32(memory + 20, 4070);
         if (cmd == 14) balance = sheng_fp_get_le32(memory + 28);
@@ -62,7 +63,11 @@ static int sendTaCmdLocked(uint32_t, int32_t &status)
 static void *IOMallocData(size_t n) { return malloc(n); }
 static void IOFreeData(void *p, size_t) { free(p); }
 static void zeroSensitive(void *p, size_t n) { memset(p, 0, n); }
-static int sendKmCmdLocked(const uint8_t *, uint32_t, uint8_t *, uint32_t, uint32_t &) { return -1; }
+static unsigned authorizations;
+static int sendKmCmdLocked(const uint8_t *, uint32_t, uint8_t *, uint32_t, uint32_t &) {
+    ++authorizations;
+    return -1;
+}
 #include "../FingerprintOperations.h"
 
 int main()
@@ -86,7 +91,14 @@ int main()
     input.record.length = 129;
     assert(dispatchSession(&a, UNIXNU_FP_OPEN_ENROLL, &input) == EINVAL);
     input.record.length = 32;
-    assert(dispatchSession(&a, UNIXNU_FP_OPEN_ENROLL, &input) == EIO && !session.owner);
+    input.secret[0] = 98;
+    auto managed = [&]{return dispatchSession(&a, UNIXNU_FP_OPEN_ENROLL, &input);};
+    assert(!managed() && !authorizations);
+    cancel();
+    assert(!session.pending.secret[0] && !session.pending.record.length);
+    assert(!managed());
+    clockMs += 30001;
+    assert(next() == ETIMEDOUT && !session.pending.secret[0] && !authorizations);
     uint8_t response[64] = {0}, hat[69] = {};
     uint8_t fields[] = {0xa7,4,7,11,0,12,1,13,2,14,1,15,3,16,0x58,32};
     memcpy(response + 8, fields, sizeof fields);
@@ -123,6 +135,15 @@ int main()
         return next();
     };
     assert(!load() && capture() == EEXIST);
+    assert(!managed() && !dispatchSession(&a, UNIXNU_FP_IMPORT, &chunk) && !next());
+    assert(capture() == EEXIST && !authorizations && !session.pending.secret[0]);
+    matched = 0;
+    assert(!managed() && !dispatchSession(&a, UNIXNU_FP_IMPORT, &chunk) && !next());
+    assert(!capture() && session.phase == Lift && !authorizations);
+    assert(!next() && session.phase == Settle && !authorizations);
+    clockMs += 150;
+    assert(next() == EIO && authorizations == 1 && !session.pending.secret[0] && !session.owner);
+    matched = 1;
     req.operation = UnixnuFpIdentify;
     assert(!load() && !capture() && ev.kind == UnixnuFpMatched && ev.fid == 7);
     cancel();

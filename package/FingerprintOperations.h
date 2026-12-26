@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Included by FingerprintProbe.cpp. Every operation below runs under cmdLock.
-// No client buffer survives a control callback. Owner credentials are consumed synchronously.
+// No client pointer survives a control callback. The pending owner input is
+// wiped on authorization, disconnect, cancellation, expiry and suspend.
 enum FpPhase { Import, Begin, Touch, Capture, Lift, Settle, Export, Done };
 struct FpSession {
     FpCtlClient *owner;
     UnixnuFpOwnerRecord record;
+    UnixnuFpEnrollment pending;
     UnixnuFpRequest request;
     FpPhase phase;
     uint64_t deadline, next;
@@ -130,6 +132,15 @@ static int armTouch()
 
 static int beginEnrollment()
 {
+    // Import and duplicate identification can consume or outlive a previous
+    // challenge. Bind a fresh HAT immediately before BEGIN_ENROLL.
+    if (session.pending.record.length) {
+        UnixnuFpOwnerRecord scratch{};
+        int rc = FpOwner::authorize(session.pending, scratch);
+        zeroSensitive(&session.pending, sizeof session.pending);
+        zeroSensitive(&scratch, sizeof scratch);
+        if (rc) return rc;
+    }
     if (fpBio(SHENG_FP_TA_BIO_BEGIN_ENROLL)) return EIO;
     session.enrolling = true;
     return armTouch();
@@ -309,9 +320,16 @@ static int sessionControl(FpCtlClient *client, int opt, void *data)
         if (opt == UNIXNU_FP_OPEN_ENROLL) {
             if (req.operation != UnixnuFpEnroll) return EINVAL;
             auto *input = static_cast<UnixnuFpEnrollment *>(data);
-            int rc = FpOwner::authorize(*input, session.record);
-            if (rc) { zeroSensitive(&session.record, sizeof session.record); return rc; }
-            if (input->record.length) zeroSensitive(&session.record, sizeof session.record);
+            if (input->record.length) {
+                if (input->record.length < 32 || input->record.length > sizeof input->record.bytes)
+                    return EINVAL;
+                memcpy(&session.pending, input, sizeof session.pending);
+            } else {
+                // First-time provisioning must return the opaque record before
+                // the client can begin. There is no duplicate check on an empty DB.
+                int rc = FpOwner::authorize(*input, session.record);
+                if (rc) { zeroSensitive(&session.record, sizeof session.record); return rc; }
+            }
         }
         session.owner = client;
         session.request = req;

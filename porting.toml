@@ -722,7 +722,7 @@ result = "The driver invalidates a defunct FPC controller, suppresses stale read
 [[area.evidence]]
 kind = "source"
 reference = "package/FingerprintOwner.h"
-result = "Optional owner authorization binds the Gatekeeper response to the FPC challenge within a privileged enrollment session. The driver checks the exact template set change before exporting an edited database. Existing operation layouts and legacy commands remain available."
+result = "Optional owner authorization binds the Gatekeeper response to the FPC challenge within a privileged enrollment session. For existing owners it requests a fresh token after duplicate detection, immediately before beginning enrollment. The driver checks the exact template set change before exporting an edited database. Existing operation layouts and legacy commands remain available."
 
 [[area.evidence]]
 kind = "source"
