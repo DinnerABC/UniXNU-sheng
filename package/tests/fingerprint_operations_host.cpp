@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Exercise the actual session implementation with a deterministic command transport.
 #include <cassert>
+#include <initializer_list>
 #define IOLog(...) ((void)0)
 #include <cerrno>
 #include "../ShengFingerprint.h"
@@ -11,6 +12,10 @@ static struct {
     struct { void *va; unsigned size; } qseeCmd;
     int cmdLock, sleeping;
 } gFp;
+#include "../FingerprintRecovery.h"
+static FpRecovery recovery{};
+static uint32_t controller = 4;
+static unsigned failCmd, calls, delayMs;
 static uint64_t clockMs;
 static bool added, ignoreDelete;
 static unsigned templates, matched, balance, irq, returnedId = 7;
@@ -22,6 +27,12 @@ static void IOLockUnlock(int) {}
 static int sendTaCmdLocked(uint32_t, int32_t &status)
 {
     unsigned target = sheng_fp_get_le32(memory), cmd = sheng_fp_get_le32(memory + 4);
+    ++calls;
+    if (target == SHENG_FP_TA_TARGET_BIO && cmd == SHENG_FP_TA_BIO_IDENTIFY) clockMs += delayMs;
+    if (failCmd && failCmd == ((target << 8) | cmd)) {
+        recovery.invalidate(gFp.state, controller, failCmd, FpRecovery::defunct, clockMs);
+        return -3;
+    }
     status = 0;
     if (target == SHENG_FP_TA_TARGET_DB) {
         if (cmd == 6) sheng_fp_put_le32(memory + 20, 4070);
@@ -126,6 +137,43 @@ int main()
     matched = 2;
     assert(!load() && !capture() && ev.kind == UnixnuFpNoMatch && !ev.fid);
     cancel();
+    // Expiry during a synchronous trusted call must not publish a match.
+    matched = 1; returnedId = 7;
+    delayMs = 1100;
+    assert(!load() && capture() == ETIMEDOUT && !session.owner);
+    delayMs = 0;
+    // Real dispatch, simulated dead controller. An update failure also
+    // invalidates the match. No cleanup commands or operation replay.
+    for (unsigned command : {0xb04u, 0xb05u}) {
+        failCmd = command;
+        assert(!load() && capture() == EIO && !session.owner && !controller);
+        assert(ev.kind != UnixnuFpMatched && !gFp.state.auth_key_synced);
+        UnixnuFpInfo info{};
+        sheng_fp_fill_info(&gFp.state, 0, &info);
+        assert(info.init_state == UnixnuFpFailed && (info.state & UNIXNU_FP_STATE_DEVICE_ERROR));
+        unsigned before = calls;
+        assert(open() == ENXIO && !claimLegacy(&b) && before == calls);
+        assert(!recovery.start(clockMs, false) && !recovery.start(clockMs + 100, true));
+        clockMs += 100;
+        assert(recovery.start(clockMs, false) && recovery.retired);
+        assert(!recovery.start(clockMs, false));
+        recovery.retired = 0;
+        controller = 5;
+        gFp.state.bio_state = ShengFpBioReady;
+        gFp.state.auth_key_synced = 1;
+        gFp.state.qsee_stage = ShengFpQseeBioReady;
+        recovery.finish(true, clockMs);
+        failCmd = 0;
+        assert(next() == ECANCELED && before == calls);
+        assert(!load() && !capture() && ev.kind == UnixnuFpMatched);
+        cancel();
+    }
+    assert(recovery.completed == 2 && recovery.firstCommand == 0xb04);
+    FpRecovery limit = recovery;
+    auto state = gFp.state;
+    uint32_t obj = 6;
+    limit.invalidate(state, obj, 0xb04, FpRecovery::defunct, clockMs);
+    assert(!limit.start(clockMs + 500, false) && limit.phase == FpRecovery::Offline);
     req.operation = UnixnuFpDelete;
     req.fid = 8;
     assert(load() == ENOENT);

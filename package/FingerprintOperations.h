@@ -50,9 +50,9 @@ static int finishTransfer()
 
 static void closeSession()
 {
-    (void)finishTransfer();
+    if (!recovery.blocked()) (void)finishTransfer();
     // Release an unfinished TA enrollment without committing a new owner file.
-    if (session.enrolling && !gFp.state.qsee_err)
+    if (!recovery.blocked() && session.enrolling && !gFp.state.qsee_err)
         (void)fpCommand(SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_END_ENROLL);
     zeroSensitive(&session, sizeof session);
 }
@@ -263,7 +263,9 @@ static int stepOperation(UnixnuFpEvent &ev)
         ev.kind = UnixnuFpEnrolled;
         return publishEdit(ev);
     }
+    if (nowMs() >= session.deadline) return ETIMEDOUT;
     if (fpBio(SHENG_FP_TA_BIO_IDENTIFY, 0, &status)) return EIO;
+    if (nowMs() >= session.deadline) return ETIMEDOUT;
     if ((uint32_t)status == 0xf11fc064u && ++session.rejected < 3) return 0;
     if (status) return EIO;
     uint32_t matched = sheng_fp_get_le32(fpBuffer() + 48);
@@ -285,8 +287,10 @@ static int stepOperation(UnixnuFpEvent &ev)
     for (uint32_t i = 0; i < session.count; ++i)
         if (ev.fid && ev.fid == session.ids[i]) known = true;
     if (!known) return EPROTO;
+    if (fpBio(SHENG_FP_TA_BIO_IDENTIFY_UPDATE)) return EIO;
+    if (nowMs() >= session.deadline) return ETIMEDOUT;
     ev.kind = UnixnuFpMatched;
-    if (!fpBio(SHENG_FP_TA_BIO_IDENTIFY_UPDATE) && sheng_fp_get_le32(fpBuffer() + 16) == 1)
+    if (sheng_fp_get_le32(fpBuffer() + 16) == 1)
         return publishChange(ev);
     return 0;
 }
@@ -295,6 +299,7 @@ static int sessionControl(FpCtlClient *client, int opt, void *data)
 {
     if (!client) return EINVAL;
     if (opt == UNIXNU_FP_OPEN || opt == UNIXNU_FP_OPEN_ENROLL) {
+        if (recovery.blocked()) return ENXIO;
         if (session.owner || legacyClients > (client->legacy ? 1u : 0u)) return EBUSY;
         UnixnuFpRequest req;
         memcpy(&req, data, sizeof req);
@@ -358,7 +363,7 @@ static bool claimLegacy(void *unit)
     if (!unit || !gFp.cmdLock) return false;
     auto *client = static_cast<FpCtlClient *>(unit);
     IOLockLock(gFp.cmdLock);
-    bool allowed = !session.owner;
+    bool allowed = !session.owner && !recovery.blocked();
     if (allowed && !client->legacy) { client->legacy = true; ++legacyClients; }
     IOLockUnlock(gFp.cmdLock);
     return allowed;

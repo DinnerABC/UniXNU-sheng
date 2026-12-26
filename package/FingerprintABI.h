@@ -77,6 +77,10 @@ typedef char UnixnuFpV1SizeCheck[sizeof(UnixnuFpStatusV1) == 112 ? 1 : -1];
 #define UNIXNU_FP_CAP_OWNER_AUTH (1u << 7)
 #define UNIXNU_FP_OPEN_ENROLL 14
 #define UNIXNU_FP_OWNER_RECORD 15
+/* Asynchronous maintenance on an idle privileged socket, no payload.
+ * Existing clients need no changes. Poll GET_INFO for readiness. */
+#define UNIXNU_FP_CAP_RENEW (1u << 8)
+#define UNIXNU_FP_RENEW 16
 #define UNIXNU_FP_OPEN   9
 #define UNIXNU_FP_CANCEL 10
 #define UNIXNU_FP_IMPORT 11

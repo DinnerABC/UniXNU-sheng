@@ -348,7 +348,7 @@ static inline void sheng_fp_fill_info(const ShengFpState *st, uint32_t sleeping,
     out->capabilities = UNIXNU_FP_CAP_MANAGED_INIT | UNIXNU_FP_CAP_KEY_SYNC |
                         UNIXNU_FP_CAP_WAIT_TOUCH | UNIXNU_FP_CAP_SLEEP |
                         UNIXNU_FP_CAP_IDENTIFY | UNIXNU_FP_CAP_ENROLL | UNIXNU_FP_CAP_MANAGE |
-                        UNIXNU_FP_CAP_OWNER_AUTH;
+                        UNIXNU_FP_CAP_OWNER_AUTH | UNIXNU_FP_CAP_RENEW;
     if (st->powered) out->state |= UNIXNU_FP_STATE_POWERED;
     if (st->auth_key_synced) out->state |= UNIXNU_FP_STATE_KEY_READY;
     if (sleeping) out->state |= UNIXNU_FP_STATE_SLEEPING;

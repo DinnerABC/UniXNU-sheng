@@ -182,6 +182,9 @@ constexpr uint32_t kFpTimeMemId = QTEE_OBJ_NS_BIT | 0x204u;
 constexpr uint32_t kFpTimeCboId = QTEE_OBJ_NS_BIT | 0x205u;
 constexpr uint32_t kFpTimeMapId = QTEE_OBJ_NS_BIT | 0x206u;
 
+#include "FingerprintRecovery.h"
+static FpRecovery recovery;
+
 struct FpHw {
     Region rst, irq, rsc;
     QcomRpmhResource rail;
@@ -395,7 +398,8 @@ int qseeInvoke(uint32_t cxt, uint32_t op,
             flushRange(gFp.qseeIn.va, inSize);
             gFp.state.qsee_res = static_cast<uint32_t>(r.x2);
             if (r.x2 != QTEE_MSG_OK) { gFp.state.qsee_err = -3; return -3; }
-            return qtee_unpack_invoke(gFp.qseeIn.va, inSize, ob, nob, obSizes, oo, noo) == 0 ? 0 : -4;
+            gFp.state.qsee_err = qtee_unpack_invoke(gFp.qseeIn.va, inSize, ob, nob, obSizes, oo, noo) == 0 ? 0 : -4;
+            return gFp.state.qsee_err;
         }
         auto *cb = static_cast<qtee_msg_callback *>(gFp.qseeOut.va);
         const uint32_t cbOp = cb->op & QTEE_OP_MASK;
@@ -504,12 +508,115 @@ int sendTaCmdLocked(uint32_t cmdBytes, int32_t &taStatusOut) {
     };
     const uint32_t cio[4] = {QTEE_OBJ_NULL, QTEE_OBJ_NULL, QTEE_OBJ_NULL, QTEE_OBJ_NULL};
     uint32_t cobSizes[2] = {0, 0};
+    const uint32_t command = (sheng_fp_get_le32(static_cast<uint8_t *>(gFp.qseeCmd.va)) << 8)
+        | sheng_fp_get_le32(static_cast<uint8_t *>(gFp.qseeCmd.va) + 4);
     const int rc = qseeInvoke(gFp.appController, QTEE_COMPAT_OP_SEND_REQ, cib, 4, cob, 2, cobSizes,
                               cio, 4, nullptr, 0);
     flushRange(gFp.qseeCmd.va, cmdBytes);
+    // A remote exception invalidates only this FPC controller. Never use a
+    // stale qsee_res from a previous call or a KeyMint/listener invocation.
+    if (rc == -3 && gFp.state.qsee_res == FpRecovery::defunct) {
+        recovery.invalidate(gFp.state, gFp.appController, command, gFp.state.qsee_res, nowMs());
+        IOLog("[fingerprint] FPC object lost cmd=%x faults=%u\n", command, recovery.failures);
+    }
     if (rc != 0 || cobSizes[1] < SHENG_FP_QSEE_RSP_BYTES) return rc ? rc : -6;
     taStatusOut = static_cast<int32_t>(sheng_fp_get_le32(rspOut));
     return 0;
+}
+
+// File operations run outside cmdLock, including during recovery.
+static int readFpcFirmware(uint8_t *&fwBuf, uint64_t &fwSize, unsigned triesLimit)
+{
+    if (!&sheng_fw_open || !&sheng_fw_read || !&sheng_fw_close) {
+        return ENOENT;
+    }
+    static const char *const kFpcTaPaths[] = {
+        "modem:fpcsheng",
+        kFpcTaFirmware,
+    };
+    void *file = nullptr;
+    int openRc = -1;
+    for (unsigned tries = 0; tries < triesLimit && !file; ++tries) {
+        for (unsigned p = 0; p < 2 && !file; ++p) {
+            openRc = sheng_fw_open(kFpcTaPaths[p], &file, &fwSize);
+            if (openRc == 0 && file) break;
+            file = nullptr;
+        }
+        if (!file && triesLimit > 1) IOSleep(250);
+    }
+    if (openRc != 0 || !file || !fwSize || fwSize > kFpQseeInBytes - 4096u) {
+        if (file) sheng_fw_close(file);
+        return openRc ? openRc : EINVAL;
+    }
+    fwBuf = static_cast<uint8_t *>(IOMallocData(static_cast<size_t>(fwSize)));
+    if (!fwBuf) { sheng_fw_close(file); return ENOMEM; }
+    const int readRc = sheng_fw_read(file, 0, fwBuf, static_cast<size_t>(fwSize));
+    sheng_fw_close(file);
+    if (readRc != 0) {
+        IOFreeData(fwBuf, static_cast<size_t>(fwSize));
+        return readRc;
+    }
+    return 0;
+}
+
+static bool loadFpcLocked(uint8_t *fwBuf, uint64_t fwSize)
+{
+    gFp.state.qsee_fw_bytes = static_cast<uint32_t>(fwSize);
+
+    static const char kAppName[9] = "fpcsheng";
+    uint8_t distName[256];
+    memset(distName, 0, sizeof distName);
+    const qtee_buf_desc ib[2] = {
+        {fwBuf, nullptr, static_cast<uint32_t>(fwSize)},
+        {kAppName, nullptr, sizeof kAppName},
+    };
+    const qtee_buf_desc ob[1] = {{nullptr, distName, sizeof distName}};
+    uint32_t obLen = 0, taObj = 0;
+    const int loadRc = qseeInvoke(gFp.appLoader, QTEE_LOADER_OP_LOAD_BUF, ib, 2, ob, 1, &obLen,
+                                  nullptr, 0, &taObj, 1);
+    if (loadRc != 0 || !taObj) {
+        gFp.state.qsee_stage = -5; return false;
+    }
+    gFp.appController = taObj;
+    gFp.state.qsee_ta_obj = taObj;
+    gFp.state.qsee_err = 0;
+    gFp.state.ta_ver_rc = -1;
+    gFp.state.ta_sensor_rc = -1;
+    gFp.state.qsee_stage = ShengFpQseeTaLoaded;
+
+    // Only a newly loaded controller can reset the one-shot BIO_INIT guard.
+    gFp.state.bio_state = ShengFpBioIdle;
+    gFp.state.ta_bio_rc = -1;
+    gFp.state.ta_ver[0] = 0;
+    return true;
+}
+
+static void initializeFpcLocked()
+{
+    const uint32_t verLen = sheng_fp_pack_ta_common_ver(static_cast<uint8_t *>(gFp.qseeCmd.va), gFp.qseeCmd.size);
+    int32_t verStatus = -1;
+    if (verLen && sendTaCmdLocked(verLen, verStatus) == 0) {
+        gFp.state.ta_ver_rc = verStatus;
+        if (verStatus == 0) {
+            sheng_fp_parse_ta_common_ver(static_cast<const uint8_t *>(gFp.qseeCmd.va), gFp.qseeCmd.size,
+                                         gFp.state.ta_ver, sizeof gFp.state.ta_ver);
+            gFp.state.qsee_stage = ShengFpQseeCmdReady;
+        }
+    }
+
+    if (gFp.state.qsee_stage != ShengFpQseeCmdReady) return;
+    const uint32_t senLen = sheng_fp_pack_ta_sensor_init(static_cast<uint8_t *>(gFp.qseeCmd.va), gFp.qseeCmd.size);
+    int32_t senStatus = -1;
+    if (senLen && sendTaCmdLocked(senLen, senStatus) == 0) {
+        gFp.state.ta_sensor_rc = senStatus;
+        if (senStatus == 0) gFp.state.qsee_stage = ShengFpQseeSensorInit;
+    }
+    // Run single-shot BIO_INIT in kernel space so userspace can never exhaust the
+    // stock TA's 8-instance algorithm pool across invocations or processes.
+    if (gFp.state.qsee_stage >= ShengFpQseeSensorInit) {
+        int32_t bioStatus = -1;
+        (void)ensureBioInitLocked(bioStatus);
+    }
 }
 
 void probeQseeChannel() {
@@ -553,62 +660,17 @@ void probeQseeChannel() {
     gFp.appLoader = appLoader;
     gFp.state.qsee_stage = ShengFpQseeLoaderReady;
 
-    if (!&sheng_fw_open || !&sheng_fw_read || !&sheng_fw_close) {
-        gFp.state.qsee_stage = ShengFpQseeFwMissing; return;
-    }
-    static const char *const kFpcTaPaths[] = {
-        "modem:fpcsheng",
-        kFpcTaFirmware,
-    };
-    void *file = nullptr;
+    uint8_t *fwBuf = nullptr;
     uint64_t fwSize = 0;
-    int openRc = -1;
-    for (unsigned tries = 0; tries < 40 && !file; ++tries) {
-        for (unsigned p = 0; p < 2 && !file; ++p) {
-            openRc = sheng_fw_open(kFpcTaPaths[p], &file, &fwSize);
-            if (openRc == 0 && file) break;
-            file = nullptr;
-        }
-        if (!file) IOSleep(250);
-    }
-    if (openRc != 0 || !file || !fwSize || fwSize > kFpQseeInBytes - 4096u) {
-        if (file) sheng_fw_close(file);
-        gFp.state.qsee_stage = ShengFpQseeFwMissing;
-        gFp.state.qsee_err = openRc ? -openRc : -22;
+    int rc = readFpcFirmware(fwBuf, fwSize, 40);
+    if (rc) {
+        gFp.state.qsee_stage = rc == ENOENT ? ShengFpQseeFwMissing : -4;
+        gFp.state.qsee_err = -rc;
         return;
     }
-    uint8_t *fwBuf = static_cast<uint8_t *>(IOMallocData(static_cast<size_t>(fwSize)));
-    if (!fwBuf) { sheng_fw_close(file); gFp.state.qsee_stage = -4; gFp.state.qsee_err = -12; return; }
-    const int readRc = sheng_fw_read(file, 0, fwBuf, static_cast<size_t>(fwSize));
-    sheng_fw_close(file);
-    if (readRc != 0) {
-        IOFreeData(fwBuf, static_cast<size_t>(fwSize));
-        gFp.state.qsee_stage = -4; gFp.state.qsee_err = -readRc; return;
-    }
-    gFp.state.qsee_fw_bytes = static_cast<uint32_t>(fwSize);
-
-    static const char kAppName[9] = "fpcsheng";
-    uint8_t distName[256];
-    memset(distName, 0, sizeof distName);
-    const qtee_buf_desc ib[2] = {
-        {fwBuf, nullptr, static_cast<uint32_t>(fwSize)},
-        {kAppName, nullptr, sizeof kAppName},
-    };
-    const qtee_buf_desc ob[1] = {{nullptr, distName, sizeof distName}};
-    uint32_t obLen = 0, taObj = 0;
-    const int loadRc = qseeInvoke(gFp.appLoader, QTEE_LOADER_OP_LOAD_BUF, ib, 2, ob, 1, &obLen,
-                                  nullptr, 0, &taObj, 1);
+    const bool loaded = loadFpcLocked(fwBuf, fwSize);
     IOFreeData(fwBuf, static_cast<size_t>(fwSize));
-    if (loadRc != 0 || !taObj) {
-        gFp.state.qsee_stage = -5; return;
-    }
-    gFp.appController = taObj;
-    gFp.state.qsee_ta_obj = taObj;
-    gFp.state.qsee_err = 0;
-    gFp.state.ta_ver_rc = -1;
-    gFp.state.ta_sensor_rc = -1;
-    gFp.state.qsee_stage = ShengFpQseeTaLoaded;
-
+    if (!loaded) return;
     // Allocate SHM-registered command buffer (prefer 256 KiB for encrypted db_blob, with graceful fallback).
     static const uint32_t kCmdSizes[3] = {SHENG_FP_CTL_MAX_CMD_BYTES, 65536u, SHENG_FP_QSEE_CMD_BUF_BYTES};
     bool cmdAllocOk = false;
@@ -620,29 +682,7 @@ void probeQseeChannel() {
     }
 
     if (gFp.cmdLock) IOLockLock(gFp.cmdLock);
-    const uint32_t verLen = sheng_fp_pack_ta_common_ver(static_cast<uint8_t *>(gFp.qseeCmd.va), gFp.qseeCmd.size);
-    int32_t verStatus = -1;
-    if (verLen && sendTaCmdLocked(verLen, verStatus) == 0) {
-        gFp.state.ta_ver_rc = verStatus;
-        if (verStatus == 0) {
-            sheng_fp_parse_ta_common_ver(static_cast<const uint8_t *>(gFp.qseeCmd.va), gFp.qseeCmd.size,
-                                         gFp.state.ta_ver, sizeof gFp.state.ta_ver);
-            gFp.state.qsee_stage = ShengFpQseeCmdReady;
-        }
-    }
-
-    const uint32_t senLen = sheng_fp_pack_ta_sensor_init(static_cast<uint8_t *>(gFp.qseeCmd.va), gFp.qseeCmd.size);
-    int32_t senStatus = -1;
-    if (senLen && sendTaCmdLocked(senLen, senStatus) == 0) {
-        gFp.state.ta_sensor_rc = senStatus;
-        if (senStatus == 0) gFp.state.qsee_stage = ShengFpQseeSensorInit;
-    }
-    // Run single-shot BIO_INIT in kernel space so userspace can never exhaust the
-    // stock TA's 8-instance algorithm pool across invocations or processes.
-    if (gFp.state.qsee_stage >= ShengFpQseeSensorInit) {
-        int32_t bioStatus = -1;
-        (void)ensureBioInitLocked(bioStatus);
-    }
+    initializeFpcLocked();
     if (gFp.cmdLock) IOLockUnlock(gFp.cmdLock);
 
     // Opportunistically load keymint.mbn and sync the TrustZone HMAC auth key
@@ -655,7 +695,7 @@ errno_t syncAuthKey() {
     if (!gFp.cmdLock) return ENXIO;
     const errno_t loadError = loadKmTa();
     IOLockLock(gFp.cmdLock);
-    if (__atomic_load_n(&gFp.sleeping, __ATOMIC_ACQUIRE)) {
+    if (recovery.blocked() || __atomic_load_n(&gFp.sleeping, __ATOMIC_ACQUIRE)) {
         IOLockUnlock(gFp.cmdLock);
         return ECANCELED;
     }
@@ -912,6 +952,53 @@ int sendKmCmdLocked(const uint8_t *req, uint32_t reqBytes, uint8_t *rsp, uint32_
 
 #include "FingerprintOperations.h"
 
+// Called by the existing worker with cmdLock held, returned with it held.
+// Never reissue an operation. The next socket must import its own owner DB.
+static void recoverFpcLocked()
+{
+    if (!recovery.start(nowMs(), session.owner || legacyClients ||
+            __atomic_load_n(&gFp.sleeping, __ATOMIC_ACQUIRE))) return;
+    IOLockUnlock(gFp.cmdLock);
+    uint8_t *fw = nullptr;
+    uint64_t size = 0;
+    int rc = readFpcFirmware(fw, size, 1);
+    IOLockLock(gFp.cmdLock);
+    if (!rc) {
+        if (__atomic_load_n(&gFp.sleeping, __ATOMIC_ACQUIRE)) {
+            recovery.phase = FpRecovery::Queued;
+            --recovery.budgetUsed;
+            IOFreeData(fw, static_cast<size_t>(size));
+            return;
+        }
+        if (recovery.retired) {
+            // Drop the controller reference, not the shared loader/KeyMint.
+            int released = qseeInvoke(recovery.retired, QTEE_OP_RELEASE, nullptr, 0,
+                                       nullptr, 0, nullptr, nullptr, 0, nullptr, 0);
+            if (!released || (released == -3 && gFp.state.qsee_res == FpRecovery::defunct))
+                recovery.retired = 0;
+            else rc = EIO;
+        }
+        if (!rc) {
+            zeroSensitive(gFp.qseeCmd.va, gFp.qseeCmd.size);
+            flushRange(gFp.qseeCmd.va, gFp.qseeCmd.size);
+            if (!loadFpcLocked(fw, size)) rc = EIO;
+        }
+        IOFreeData(fw, static_cast<size_t>(size));
+        if (!rc) {
+            initializeFpcLocked();
+            if (gFp.state.bio_state != ShengFpBioReady || !gFp.appController) rc = EIO;
+            else if (gFp.kmController) rc = syncAuthKeyLocked();
+            else if (recovery.hadKey) rc = ENXIO;
+            gFp.state.key_error = gFp.state.auth_key_synced ? 0 : (rc ? rc : ENOENT);
+        }
+    }
+    if (rc && gFp.appController)
+        recovery.invalidate(gFp.state, gFp.appController, 0, (uint32_t)-EIO, nowMs());
+    recovery.finish(!rc, nowMs());
+    IOLog("[fingerprint] restore attempt=%u completed=%u rc=%d phase=%u qres=%x\n",
+          recovery.attempts, recovery.completed, rc, recovery.phase, gFp.state.qsee_res);
+}
+
 errno_t fpCtlConnect(kern_ctl_ref, sockaddr_ctl *, void **unitinfo) {
     auto *c = static_cast<FpCtlClient *>(IOMallocData(sizeof(FpCtlClient)));
     if (!c) return ENOMEM;
@@ -982,6 +1069,24 @@ errno_t fpCtlGetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data,
 }
 
 errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data, size_t len) {
+    if (opt == UNIXNU_FP_RENEW) {
+        if (len || !unitinfo) return EINVAL;
+        if (!gFp.cmdLock) return ENXIO;
+        IOLockLock(gFp.cmdLock);
+        int result = 0;
+        const uint64_t now = nowMs();
+        if (session.owner || legacyClients || recovery.phase == FpRecovery::Loading ||
+            recovery.phase == FpRecovery::Queued || __atomic_load_n(&gFp.sleeping, __ATOMIC_ACQUIRE))
+            result = EBUSY;
+        else if (recovery.budgetUsed >= 2 && now - recovery.window < 60000) result = EAGAIN;
+        else if (recovery.phase == FpRecovery::Offline) {
+            recovery.phase = FpRecovery::Queued;
+            recovery.due = now;
+        } else if (!gFp.appController || gFp.state.bio_state != ShengFpBioReady) result = ENXIO;
+        else recovery.invalidate(gFp.state, gFp.appController, 0, (uint32_t)-ECANCELED, now);
+        IOLockUnlock(gFp.cmdLock);
+        return result;
+    }
     if (opt == UNIXNU_FP_OPEN_ENROLL || opt == UNIXNU_FP_OPEN || opt == UNIXNU_FP_IMPORT || opt == UNIXNU_FP_CANCEL) {
         const size_t size = opt == UNIXNU_FP_OPEN_ENROLL ? sizeof(UnixnuFpEnrollment) :
             opt == UNIXNU_FP_OPEN ? sizeof(UnixnuFpRequest) :
@@ -1296,7 +1401,10 @@ void fpThread(void *, wait_result_t) {
         bool edge = false;
         uint32_t edges = 0;
         if (gFp.cmdLock) IOLockLock(gFp.cmdLock);
-        if (gFp.cmdLock) expireSession();
+        if (gFp.cmdLock) {
+            expireSession();
+            recoverFpcLocked();
+        }
         if (gFp.state.key_error != ENOENT || gFp.state.auth_key_synced) keyRetries = 0;
         if (hwIrqRead(&gFp, &lvl) == 0 && sheng_fp_observe_irq(&gFp.state, lvl, nowMs())) {
             syncStats();
@@ -1333,8 +1441,14 @@ extern "C" int sheng_fp_status_text(char *out, size_t cap) {
     int n = sheng_fp_format_status(&gFp.state, out, cap);
     if (n <= 0 || !cap) return 0;
     if ((size_t)n >= cap) return (int)cap - 1;
-    snprintf(out + n, cap - n, " tm=%u op=%x rc=%x", gFp.timeRegistered ? 1u : 0u,
-             fpLastCommand, fpLastStatus);
+    if (recovery.attempts || recovery.failures || recovery.blocked()) {
+        snprintf(out, cap, "sensor=fpc1020 powered=%u edges=%u qsee=%d qerr=%d qres=0x%x bio=%u key=%u tm=%u op=%x rc=%x phase=%u attempts=%u restored=%u faults=%u first=%x/%x",
+                 gFp.state.powered, gFp.state.irq_edges, gFp.state.qsee_stage, gFp.state.qsee_err,
+                 gFp.state.qsee_res, gFp.state.bio_state, gFp.state.auth_key_synced, gFp.timeRegistered ? 1u : 0u,
+                 fpLastCommand, fpLastStatus, recovery.phase, recovery.attempts, recovery.completed,
+                 recovery.failures, recovery.firstCommand, recovery.firstResult);
+    } else snprintf(out + n, cap - n, " tm=%u op=%x rc=%x", gFp.timeRegistered ? 1u : 0u,
+                    fpLastCommand, fpLastStatus);
     return (int)strnlen(out, cap);
 }
 
