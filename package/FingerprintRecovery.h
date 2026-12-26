@@ -4,7 +4,8 @@ struct FpRecovery {
     enum Phase : uint32_t { Healthy, Queued, Loading, Offline };
     Phase phase;
     uint32_t retired, failures, attempts, completed, firstCommand, firstResult;
-    bool hadKey;
+    bool hadKey, switching;
+    uint64_t lastSwitch;
     uint64_t due, window;
     unsigned budgetUsed;
 
@@ -37,8 +38,10 @@ struct FpRecovery {
     {
         if (phase != Queued || busy || now < due) return false;
         if (!budgetUsed || now - window >= 60000) { window = now; budgetUsed = 0; }
-        if (budgetUsed >= 2) { phase = Offline; return false; }
-        ++budgetUsed;
+        if (!switching) {
+            if (budgetUsed >= 2) { phase = Offline; return false; }
+            ++budgetUsed;
+        }
         ++attempts;
         phase = Loading;
         return true;
@@ -46,6 +49,7 @@ struct FpRecovery {
 
     void finish(bool ready, uint64_t now)
     {
+        switching = false;
         if (ready) { ++completed; phase = Healthy; return; }
         phase = budgetUsed < 2 ? Queued : Offline;
         due = now + 2000;

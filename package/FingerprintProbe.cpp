@@ -956,7 +956,7 @@ int sendKmCmdLocked(const uint8_t *req, uint32_t reqBytes, uint8_t *rsp, uint32_
 // Never reissue an operation. The next socket must import its own owner DB.
 static void recoverFpcLocked()
 {
-    if (!recovery.start(nowMs(), session.owner || legacyClients ||
+    if (!recovery.start(nowMs(), (session.owner && session.phase != Renew) || legacyClients ||
             __atomic_load_n(&gFp.sleeping, __ATOMIC_ACQUIRE))) return;
     IOLockUnlock(gFp.cmdLock);
     uint8_t *fw = nullptr;
@@ -966,7 +966,7 @@ static void recoverFpcLocked()
     if (!rc) {
         if (__atomic_load_n(&gFp.sleeping, __ATOMIC_ACQUIRE)) {
             recovery.phase = FpRecovery::Queued;
-            --recovery.budgetUsed;
+            if (!recovery.switching) --recovery.budgetUsed;
             IOFreeData(fw, static_cast<size_t>(size));
             return;
         }
@@ -994,6 +994,7 @@ static void recoverFpcLocked()
     }
     if (rc && gFp.appController)
         recovery.invalidate(gFp.state, gFp.appController, 0, (uint32_t)-EIO, nowMs());
+    if (!rc) edited = false;
     recovery.finish(!rc, nowMs());
     IOLog("[fingerprint] restore attempt=%u completed=%u rc=%d phase=%u qres=%x\n",
           recovery.attempts, recovery.completed, rc, recovery.phase, gFp.state.qsee_res);

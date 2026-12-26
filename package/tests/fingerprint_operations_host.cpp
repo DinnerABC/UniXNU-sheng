@@ -9,6 +9,7 @@ struct FpCtlClient { bool legacy; };
 static uint8_t memory[4096];
 static struct {
     ShengFpState state;
+    uint32_t appController;
     struct { void *va; unsigned size; } qseeCmd;
     int cmdLock, sleeping;
 } gFp;
@@ -73,6 +74,7 @@ static int sendKmCmdLocked(const uint8_t *, uint32_t, uint8_t *, uint32_t, uint3
 int main()
 {
     gFp.cmdLock = 1;
+    gFp.appController = 4;
     gFp.qseeCmd = {memory, sizeof memory};
     gFp.state.bio_state = ShengFpBioReady;
     FpCtlClient a{}, b{};
@@ -142,7 +144,32 @@ int main()
     assert(!capture() && session.phase == Lift && !authorizations);
     assert(!next() && session.phase == Settle && !authorizations);
     clockMs += 150;
+    assert(!next() && session.phase == Renew && !authorizations && session.snapshot);
+    assert(!next() && !authorizations);
+    auto restore = [&] {
+        clockMs += 110;
+        assert(recovery.start(clockMs, false));
+        gFp.appController = 5;
+        gFp.state.bio_state = ShengFpBioReady;
+        gFp.state.auth_key_synced = 1;
+        gFp.state.qsee_stage = ShengFpQseeBioReady;
+        recovery.retired = 0;
+        recovery.finish(true, clockMs);
+        edited = false;
+    };
+    restore();
     assert(next() == EIO && authorizations == 1 && !session.pending.secret[0] && !session.owner);
+    assert(!session.snapshot);
+    edited = true;
+    clockMs += 1000;
+    req.operation = UnixnuFpIdentify;
+    assert(!load() && session.phase == Renew);
+    restore();
+    added = true;
+    assert(next() == EPROTO && !session.owner && !session.snapshot);
+    added = false;
+    assert(!recovery.budgetUsed && !recovery.switching);
+    recovery = {};
     matched = 1;
     req.operation = UnixnuFpIdentify;
     assert(!load() && !capture() && ev.kind == UnixnuFpMatched && ev.fid == 7);

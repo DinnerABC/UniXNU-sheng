@@ -2,11 +2,13 @@
 // Included by FingerprintProbe.cpp. Every operation below runs under cmdLock.
 // No client pointer survives a control callback. The pending owner input is
 // wiped on authorization, disconnect, cancellation, expiry and suspend.
-enum FpPhase { Import, Begin, Touch, Capture, Lift, Settle, Export, Done };
+enum FpPhase { Import, Begin, Touch, Capture, Lift, Settle, Renew, Restore, Export, Done };
 struct FpSession {
     FpCtlClient *owner;
     UnixnuFpOwnerRecord record;
     UnixnuFpEnrollment pending;
+    uint8_t *snapshot;
+    uint32_t generation;
     UnixnuFpRequest request;
     FpPhase phase;
     uint64_t deadline, next;
@@ -17,6 +19,14 @@ struct FpSession {
 };
 static FpSession session;
 static unsigned legacyClients;
+static bool edited;
+static void dropSnapshot()
+{
+    if (!session.snapshot) return;
+    zeroSensitive(session.snapshot, session.request.blob_size);
+    IOFreeData(session.snapshot, session.request.blob_size);
+    session.snapshot = nullptr;
+}
 // No template identifiers, images or authentication data in diagnostics.
 static uint32_t fpLastCommand, fpLastStatus;
 
@@ -56,6 +66,7 @@ static void closeSession()
     // Release an unfinished TA enrollment without committing a new owner file.
     if (!recovery.blocked() && session.enrolling && !gFp.state.qsee_err)
         (void)fpCommand(SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_END_ENROLL);
+    dropSnapshot();
     zeroSensitive(&session, sizeof session);
 }
 
@@ -75,18 +86,19 @@ static int startTransfer(bool loading, uint32_t size)
     return sendTaCmdLocked(128, status) || status ? EIO : 0;
 }
 
-static int transferChunk(bool loading, UnixnuFpChunk *chunk)
+static int transferChunk(bool loading, UnixnuFpChunk *chunk, const uint8_t *saved = nullptr)
 {
-    if (!session.transfer || session.phase != (loading ? Import : Export)) return EINVAL;
+    if (!session.transfer || session.phase != (saved ? Restore : (loading ? Import : Export))) return EINVAL;
     const uint32_t left = session.total - session.cursor;
     const uint32_t n = left < sizeof(chunk->bytes) ? left : sizeof(chunk->bytes);
-    if (loading && (chunk->offset != session.cursor || chunk->length != n)) return EINVAL;
+    if (loading && !saved && (chunk->offset != session.cursor || chunk->length != n)) return EINVAL;
+    if (loading && !saved && session.snapshot) memcpy(session.snapshot + session.cursor, chunk->bytes, n);
     uint8_t *b = fpBuffer();
     uint32_t size = n + 32 < 128 ? 128 : n + 32;
     if (!sheng_fp_pack_ta_cmd(b, gFp.qseeCmd.size, SHENG_FP_TA_TARGET_DB,
                                loading ? 17 : 16, size)) return EMSGSIZE;
     sheng_fp_put_le32(b + 20, n);
-    if (loading) memcpy(b + 24, chunk->bytes, n);
+    if (loading) memcpy(b + 24, saved ? saved + session.cursor : chunk->bytes, n);
     int32_t remaining = -1;
     if (sendTaCmdLocked(size, remaining) || remaining != (int32_t)(left - n)) return EIO;
     if (!loading) {
@@ -96,7 +108,7 @@ static int transferChunk(bool loading, UnixnuFpChunk *chunk)
         memcpy(chunk->bytes, b + 24, n);
     }
     session.cursor += n;
-    session.deadline = nowMs() + 30000;
+    if (!saved) session.deadline = nowMs() + 30000;
     if (n != left) return 0;
     session.phase = loading ? Begin : Done;
     return finishTransfer();
@@ -142,6 +154,7 @@ static int beginEnrollment()
         if (rc) return rc;
     }
     if (fpBio(SHENG_FP_TA_BIO_BEGIN_ENROLL)) return EIO;
+    edited = true;
     session.enrolling = true;
     return armTouch();
 }
@@ -181,6 +194,51 @@ static int publishEdit(UnixnuFpEvent &ev)
     return publishChange(ev);
 }
 
+// This provider can reject BEGIN_ENROLL after a nonmatching identification
+// until its controller is recreated. Keep the duplicate check, but cross the
+// mode boundary with only the exact encrypted input and the owner ID set.
+// No sensor sample, match or write operation is replayed.
+static int changeMode()
+{
+    if (!session.snapshot || recovery.blocked() || legacyClients) return EBUSY;
+    // A planned handoff is not a fault. Keep the fault budget available.
+    if (recovery.lastSwitch && nowMs() - recovery.lastSwitch < 1000) return EBUSY;
+    recovery.lastSwitch = nowMs();
+    recovery.switching = true;
+    session.phase = Renew;
+    session.generation = recovery.completed;
+    recovery.invalidate(gFp.state, gFp.appController, 0, (uint32_t)-ECANCELED, nowMs());
+    return 0;
+}
+
+static int resumeMode()
+{
+    if (session.phase == Renew) {
+        if (recovery.phase == FpRecovery::Offline) return EIO;
+        if (recovery.blocked()) return 0;
+        if (recovery.completed != session.generation + 1 || !session.snapshot ||
+            gFp.state.bio_state != ShengFpBioReady) return EIO;
+        int rc = startTransfer(true, session.request.blob_size);
+        if (rc) return rc;
+        session.phase = Restore;
+    }
+    for (unsigned i = 0; i < 8 && session.phase == Restore; ++i) {
+        int rc = transferChunk(true, nullptr, session.snapshot);
+        if (rc) return rc;
+    }
+    if (session.phase == Restore) return 0;
+    dropSnapshot();
+    uint32_t ids[UNIXNU_FP_MAX_IDS], count = 0;
+    if (fpBio(20, 1) || readIds(ids, count) || count != session.count) return EPROTO;
+    for (uint32_t i = 0; i < count; ++i) {
+        bool known = false;
+        for (uint32_t j = 0; j < count; ++j) known |= ids[i] == session.ids[j];
+        if (!known) return EPROTO;
+    }
+    if (nowMs() >= session.deadline) return ETIMEDOUT;
+    return session.request.operation == UnixnuFpIdentify ? armTouch() : beginEnrollment();
+}
+
 static int beginOperation(UnixnuFpEvent &ev)
 {
     const auto &req = session.request;
@@ -191,7 +249,7 @@ static int beginOperation(UnixnuFpEvent &ev)
     if (!req.blob_size && count) return EBUSY;
     if (req.operation == UnixnuFpIdentify) {
         if (!count) return ENOENT;
-        return armTouch();
+        return session.snapshot ? changeMode() : armTouch();
     }
     if (req.operation == UnixnuFpList) {
         ev.kind = UnixnuFpListed;
@@ -205,6 +263,7 @@ static int beginOperation(UnixnuFpEvent &ev)
         for (uint32_t i = 0; i < count; ++i)
             if (session.ids[i] == req.fid) found = true;
         if (!found) return ENOENT;
+        edited = true;
         if (fpBio(SHENG_FP_TA_BIO_DELETE_FP, req.fid)) return EIO;
         ev.kind = UnixnuFpDeleted;
         ev.fid = req.fid;
@@ -220,6 +279,7 @@ static int beginOperation(UnixnuFpEvent &ev)
 
 static int stepOperation(UnixnuFpEvent &ev)
 {
+    if (session.phase == Renew || session.phase == Restore) return resumeMode();
     if (session.phase == Begin) return beginOperation(ev);
     int32_t status = -1;
     if (session.phase == Lift) {
@@ -238,6 +298,7 @@ static int stepOperation(UnixnuFpEvent &ev)
         if (nowMs() < session.next) return 0;
         const bool identify = session.request.operation == UnixnuFpIdentify || session.checking;
         const uint64_t deadline = session.deadline;
+        if (!session.enrolling && !identify && session.snapshot) return changeMode();
         int rc = session.enrolling || identify ? armTouch() : beginEnrollment();
         if (identify) session.deadline = deadline;
         return rc;
@@ -335,6 +396,11 @@ static int sessionControl(FpCtlClient *client, int opt, void *data)
         session.request = req;
         session.deadline = nowMs() + 30000;
         session.phase = Begin;
+        if (req.blob_size && !client->legacy && (opt == UNIXNU_FP_OPEN_ENROLL ||
+                (edited && req.operation == UnixnuFpIdentify))) {
+            session.snapshot = static_cast<uint8_t *>(IOMallocData(req.blob_size));
+            if (!session.snapshot) return ENOMEM;
+        }
         if (req.blob_size) return startTransfer(true, req.blob_size);
         return 0;
     }
