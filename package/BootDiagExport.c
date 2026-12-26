@@ -22,36 +22,6 @@ extern volatile int boot_diag_status;
 SYSCTL_DECL(_kern);
 static const char d_diag_req[] BDE_DC = "Request one enabled diagnostic export";
 static const char d_diag_st[] BDE_DC = "Diagnostic export state";
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-extern unsigned native_hid_pen_options(unsigned, bool);
-extern bool native_hid_pen_options_valid(unsigned);
-extern void native_hid_pen_ble_telemetry(uint64_t out[6]) __attribute__((weak_import));
-// A bounded local preference only. This does not grant access to pen input.
-static int unixnu_pen_motion SYSCTL_HANDLER_ARGS {
-#pragma unused(oidp, arg1, arg2)
-  unsigned enabled=0;
-  if(!PE_parse_boot_argn("touch-pen",&enabled,sizeof enabled) || enabled!=1)return ENOTSUP;
-  int value=(int)native_hid_pen_options(0,false);
-  const int result=sysctl_handle_int(oidp,&value,0,req);
-  if(result || !req->newptr)return result;
-  if(value<0 || !native_hid_pen_options_valid((unsigned)value))return EINVAL;
-  native_hid_pen_options((unsigned)value,true);
-  return 0;
-}
-SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_motion, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
-            NULL, 0, unixnu_pen_motion, "I", "Focus Pen scroll percent and stabilization level");
-
-static int unixnu_pen_ble_state SYSCTL_HANDLER_ARGS {
-#pragma unused(oidp, arg1, arg2)
-  unsigned enabled = 0;
-  if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
-  uint64_t state[6] = {1, 0, 0, 0, 0, 0};
-  if (&native_hid_pen_ble_telemetry) native_hid_pen_ble_telemetry(state);
-  return SYSCTL_OUT(req, state, sizeof state);
-}
-SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_ble_state, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
-            NULL, 0, unixnu_pen_ble_state, "S", "Read-only Focus Pen kernel BLE pressure and barrel telemetry");
-#endif
 SYSCTL_INT(_kern, OID_AUTO, unixnu_diag_request, CTLFLAG_RW | CTLFLAG_LOCKED,
            &boot_diag_request, 0, d_diag_req);
 SYSCTL_INT(_kern, OID_AUTO, unixnu_diag_status, CTLFLAG_RD | CTLFLAG_LOCKED,
