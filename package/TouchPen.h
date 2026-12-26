@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// N81A (Xiaomi Pad 6S Pro / NT36532E) active stylus 0x1d 4-plane tip/ring
+// decoder, M80p tilt LUT, and post-pen-lift palm rejection cooldown helper.
+// Offsets are relative to the THP payload (after the 257-byte SPI prefix).
 #ifndef SHENG_TOUCH_PEN_H
 #define SHENG_TOUCH_PEN_H
 
 #include <stddef.h>
 #include <stdint.h>
 
-// N81A packet layout cross-checked against ianchb/xiaomi-sheng-thp
-// 34046210932d654a4c0df0121ecc31c008f8148c and the factory panel profile.
-// Offsets are relative to the THP payload (after the 257-byte SPI prefix).
 namespace shengPen {
 constexpr size_t kindOffset = 0x38;
 constexpr unsigned kind = 0x1d;
@@ -17,9 +17,11 @@ constexpr int shortMax = 20319;
 constexpr int longMax = 30479;
 constexpr int pressureMax = 8191;
 constexpr unsigned inRange = 1, tip = 2, barrel = 4, secondBarrel = 8;
-// BLE HID reports can arrive in batches more than 300 ms apart on 26C5035r.
-// Keep this bound independent of the 100 ms SPI coordinate-loss release.
 constexpr uint64_t pressureTimeoutNs = 500000000ull;
+// Post-pen-lift palm rejection cooldown: suppress residual palm touches for
+// 250 ms after the active stylus leaves range/stream, and suppress a full-slot
+// burst (n == maxSlots) on the transition back to capacitive finger frames.
+constexpr uint64_t palmCooldownNs = 250000000ull;
 
 static inline unsigned currentPressure(unsigned value, uint64_t timestamp,
                                        uint64_t now, uint64_t maxAge)
@@ -28,7 +30,43 @@ static inline unsigned currentPressure(unsigned value, uint64_t timestamp,
 }
 
 struct Point {
-    int x, y, tiltX, tiltY;
+    int x, y, tiltX, tiltY, tipStrength;
+};
+
+struct PalmCooldown {
+    uint64_t untilNs = 0;
+    bool burstGuard = false;
+    uint32_t dropped = 0;
+
+    void reset() {
+        untilNs = 0;
+        burstGuard = false;
+    }
+
+    // Arm cooldown whenever a stylus frame is seen or when leaving stylus stream.
+    void arm(uint64_t nowNs, uint64_t durationNs = palmCooldownNs) {
+        untilNs = nowNs + durationNs;
+        burstGuard = true;
+    }
+
+    // Returns true if this finger frame should be suppressed as post-pen palm
+    // or full-slot transition burst.
+    bool shouldDropFingerFrame(uint64_t nowNs, int contactCount, int maxSlots) {
+        if (untilNs && nowNs < untilNs) {
+            if (contactCount > 0) ++dropped;
+            return true;
+        }
+        if (burstGuard) {
+            if (contactCount >= maxSlots && maxSlots > 0) {
+                ++dropped;
+                return true;
+            }
+            if (contactCount == 0) {
+                burstGuard = false;
+            }
+        }
+        return false;
+    }
 };
 
 static inline int sample(const uint8_t *plane, unsigned index)
@@ -43,7 +81,8 @@ static inline int clamp(int value, int low, int high)
 }
 
 template<unsigned Nodes, unsigned Lines, bool RowMajor>
-static bool axis(const uint8_t *plane, const uint16_t (&centres)[Nodes], int threshold, int &coordinate)
+static bool axis(const uint8_t *plane, const uint16_t (&centres)[Nodes], int threshold, int &coordinate,
+                 int *energyOut = nullptr)
 {
     const auto value = [&](unsigned node, unsigned line) {
         return sample(plane, RowMajor ? line * Nodes + node : node * Lines + line);
@@ -83,8 +122,10 @@ static bool axis(const uint8_t *plane, const uint16_t (&centres)[Nodes], int thr
     const int left = peak ? clamp(response(peak - 1) - background, 0, centre > 0 ? centre : 0) : 0;
     const int right = peak + 1 < Nodes ?
         clamp(response(peak + 1) - background, 0, centre > 0 ? centre : 0) : 0;
-    if (centre <= 0 || centre + left + right < threshold) return false;
+    const int energy = centre + left + right;
+    if (centre <= 0 || energy < threshold) return false;
     if ((peak == 0 || peak + 1 == Nodes) && centre < 650 && left + right < centre / 4) return false;
+    if (energyOut) *energyOut = energy;
 
     int offset = 0;
     if (peak && peak + 1 < Nodes) {
@@ -104,7 +145,7 @@ static bool axis(const uint8_t *plane, const uint16_t (&centres)[Nodes], int thr
     return true;
 }
 
-// M80p angle table. A low-energy ring leaves tilt neutral.
+// M80p angle table matching n81a_nova_thp_config.ini. Low-energy ring leaves tilt neutral.
 static inline int tilt(int delta)
 {
     constexpr int distances[] = {0, 500, 650, 870, 1010, 1080};
@@ -134,11 +175,13 @@ static inline bool decode(const uint8_t *payload, size_t length, bool tracking, 
     };
     const uint8_t *planes = payload + planeOffset;
     int shortAxis, longAxis;
+    int shortEnergy = 0, longEnergy = 0;
     const int signalThreshold = tracking ? 200 : 260;
-    if (!axis<40,12,false>(planes, shortCentres, signalThreshold, shortAxis) ||
-        !axis<60,8,true>(planes + planeBytes, longCentres, signalThreshold, longAxis)) return false;
+    if (!axis<40,12,false>(planes, shortCentres, signalThreshold, shortAxis, &shortEnergy) ||
+        !axis<60,8,true>(planes + planeBytes, longCentres, signalThreshold, longAxis, &longEnergy)) return false;
 
-    point = {clamp(longAxis, 0, longMax), shortMax - clamp(shortAxis, 0, shortMax), 0, 0};
+    const int tipStrength = shortEnergy < longEnergy ? shortEnergy : longEnergy;
+    point = {clamp(longAxis, 0, longMax), shortMax - clamp(shortAxis, 0, shortMax), 0, 0, tipStrength};
     int ringShort, ringLong;
     if (axis<40,12,false>(planes + 2 * planeBytes, shortCentres, 200, ringShort) &&
         axis<60,8,true>(planes + 3 * planeBytes, longCentres, 200, ringLong)) {
@@ -150,5 +193,6 @@ static inline bool decode(const uint8_t *payload, size_t length, bool tracking, 
     }
     return true;
 }
-}
+} // namespace shengPen
+
 #endif
