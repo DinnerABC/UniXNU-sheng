@@ -4,6 +4,38 @@
 
 属于 [UniXNU](https://github.com/UniXNU/UniXNU)。小米平板 6S Pro 12.4 (`sheng`, SM8550)，基于 [UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common)。
 
+## DinnerABC 自用特调 · chg5
+
+适用于小米平板 6S Pro 12.4（`sheng`，SM8550），目标系统为 **macOS 27.3（26C5035r）**。本分支记录我在已安装双系统的平板上使用的组合。设备代码基于 [上游 82b9ecf](https://github.com/UniXNU/UniXNU-sheng/tree/82b9ecf61bb4509fd69581cc8e160cc4a2e81272)，保留上游两簇、NativeMetal 和 DPU 路径。上游后续的显示待机、背光唤醒和组件更新未并入这个快照。
+
+| 使用场景 | 自用调整 |
+| --- | --- |
+| 启动应用、切换窗口、滑动 | 沿用 3 个能效核和 5 个性能核的两簇布局。输入后 2 秒内检测到应用包程序启动时，提供 600 ms 启动提示。窗口切换沿用普通输入窗口，连续输入伴随渲染时使用 260 ms 滑动窗口。前台主线程和符合条件的 Renderer 可优先使用空闲 X3，保留 GPU 提交线程优先权。[调度补丁](patches/xnu-12377/sheng-edge-front-main.patch) |
+| 视频和充电 | 抖音前台播放时沿用普通亮屏温控表。兼容 HyperOS 4 的 ADSP 电量计与认证属性编号偏移。亮屏普通模式下，采样有效且保护条件满足时，充电 15 档对系统热压力的贡献最高为 2 级。CPU、GPU、电池和其他真实热源仍可独立提高压力。[温控实现](package/ThermalLevel.h) |
+| 扬声器与麦克风 | 沿用上游 Dolby DAP 和 CS35L43 链路，配合本机原厂校准。自用 [16 级音量曲线](hal/ShengAudioVolume.h) 首档 −51 dB、半程 −31 dB、最大 0 dB，零音量静音。默认周期 10 ms，4 个在途缓冲，播放与采集安全偏移分别为 300 和 40 ms。音频服务晚到时刷新 CoreAudio 时序。未验证完整 Dolby Atmos 渲染。 |
+| 屏幕亮度 | 启用 [BLC2](package/AppleARMBacklight.cpp) 后，KTZ8866 曲线按 15、140、500 nit 三个目标点设置。滑块为零时保持最低可见亮度（DBV 892），合盖或系统关闭显示器仍可灭屏。目标值未经独立测光。 |
+| 手写笔 | `touch-pen=4` 启用内核笔路径，结合 Novatek 触控坐标、蓝牙发现和 HID 压感及按键报告。包含 M80p、P81c 报告配置，完整书写体验仍待逐型号验证。 |
+| 指纹 | 实验性 | FPC1020 驱动和配套用户态服务，需自备 TA。验证范围见上文。 |
+| 双系统与会话 | 已安装环境使用独立 `unixnu` 根分区、v0 启动头和分离载荷。配套 Core 复用匹配的只读 IPSW 挂载，遵循登录窗口的重新打开应用选项。 |
+
+### 边充边用时的 CPU 上限
+
+[充电策略](package/ShengChargeThermal.h)提供保守上限，[调频器](package/CpuFreqProbe.cpp)根据实时热状态调整大核和 X3 的请求上限。百分比相对于各频率域的非 Turbo 最高频率，不代表实测频率或性能增幅。
+
+| 充电档位 | 3–6 | 7–8 | 9–11 | 12–13 | 14–15 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 条件满足时的常态上限 | 95% | 90% | 85% | 80% | 75% |
+| 短时交互上限 | 100% | 95% | 90% | 85% | 80% |
+
+每个 1200 ms 窗口仅前 600 ms 可短时放宽，输入提示结束即回落。单纯播放视频不会触发短时加速。低电量模式、热源过热或数据不合格时不额外放宽。0–2 档、满电和未充电时不施加这项附加上限。保留 JEITA、USB、固件限流和严重过热保护。可对照 `kern.unixnu_cpufreq` 的 `scene`、`charge_cap_pct` 和 `kern.unixnu_charger_diag` 检查实际状态。
+
+### 配套源码与验证范围
+
+- 使用 [配套 Core](https://github.com/DinnerABC/UniXNU/tree/347d7bce492512ad2be324667b30359d26f2514c)，按本仓库 gitlink 取 ShengUfs、QcaBluetooth 和 ShengHidInput，打包时分别作为本地模块传入。ShengNovatekTouch 采用 [上游 PR 9](https://github.com/UniXNU/ShengNovatekTouch/pull/9) 的固定提交。固件基线为 [uefi-sheng f8cd5789](https://github.com/UniXNU/uefi-sheng/tree/f8cd5789f33614fabee0901fbb512b050efbaa58)。
+- 自用构建使用 `SHENG_BLC2=1` 和本机的 `SHENG_STOCK_AUDIO_MANIFEST`。将 `SHENG_FINGERPRINT_SOURCE` 指向[指纹用户态源码](https://github.com/DinnerABC/xiaomi-fingerprint-macos/tree/6f678239ff95aeea02a1a62b18c8a04a37b20069)。校准文件、TA、密钥、Data 种子和镜像均需自行准备。更新已安装系统时保留原分区、卷身份和策略。
+- chg5 已构建并进入桌面。首次启动电池服务未收到 ADSP 通道就绪通知，重启同一镜像后恢复，原因待查。满电时暂停了性能复测，尚无 chg5 相对 chg4 的提速或功耗结论。
+- 当前蓝牙报告测试和 7 项内核笔模型通过。旧脚本 `check-pen-port-host.py` 仍依赖已移除的 `PenMotion.h`，`check-sheng-pen-host.py` 的默认关闭检查与本分支预启用笔的配置不符。
+
 主力目标：**macOS 27.3 (`26C5035r`)** (16K CPU / 4K GPU 混合页，`NativeMetal`)。
 iPadOS (`27` / `26` / `17`) 近期未维护，仍需测试。
 
@@ -24,15 +56,17 @@ iPadOS (`27` / `26` / `17`) 近期未维护，仍需测试。
 | AirDrop | ✅ 可用 | 仅所有人 |
 | 蓝牙 | ✅ 可用 | WCN7850 HCI，音频与 HID |
 | 音频与麦克风 | ✅ 可用 | 8 扬声器 Dolby/CS35L43 HAL，4 麦 SoundWire |
-| 电池与充电 | ✅ 可用 | 双电量计，PD/MiPPS，官方温控与旁路，Pogo 协同 |
+| 电池与充电 | ⚠️ 见上文 | 双电量计、PD/MiPPS、旁路和自用温控。曾出现 ADSP 启动异常。 |
 | 休眠与唤醒 | ✅ 可用 | 息屏待机，合盖/电源键休眠唤醒，核级 PSCI 休眠 |
 | 光线传感器 | ✅ 可用 | QMI/SNS ALS 自动亮度 |
-| 指纹 | ✅ 可用 | FPC1020 TA，`Xiaomi Fingerprint.app`，`sudo` PAM (自备 TA) |
+| 指纹 | 实验性 | FPC1020 驱动和配套用户态服务，需自备 TA。验证范围见上文。 |
 | 按键与指示灯 | ✅ 可用 | 电源/音量键，状态 LED |
 | 摄像头 | ✅ 可用 | Virtual UVC 1.1 (物理 `QcomCamera` 需 `cam=1`) |
 | Apple 服务 | ✅ 可用 | Apple ID / iCloud，App Store，AirPlay，Apple Music |
 
-## 构建、CI 与刷入教程
+## 上游 v1.0.0 历史安装教程
+
+> 以下 CI 和首次安装步骤适用于旧版上游发布包。已安装 chg5 的设备请勿照此升级。
 
 ### 1. Fork 并选择 Release
 
