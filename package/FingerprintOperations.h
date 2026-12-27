@@ -173,6 +173,23 @@ static int readIds(uint32_t *ids, uint32_t &count)
     return 0;
 }
 
+// Controller reloads and adaptive template updates must preserve every
+// enrolled identity. readIds rejects duplicates, so ordering is immaterial.
+static int verifyIdentitySet()
+{
+    uint32_t ids[UNIXNU_FP_MAX_IDS], count = 0;
+    int rc = readIds(ids, count);
+    if (rc) return rc;
+    if (count != session.count) return EPROTO;
+    for (uint32_t i = 0; i < count; ++i) {
+        bool known = false;
+        for (uint32_t j = 0; j < count; ++j) known |= ids[i] == session.ids[j];
+        if (!known) return EPROTO;
+    }
+    if (nowMs() >= session.deadline) return ETIMEDOUT;
+    return 0;
+}
+
 // Verify the exact set delta before releasing the new encrypted database.
 static int publishEdit(UnixnuFpEvent &ev)
 {
@@ -228,14 +245,9 @@ static int resumeMode()
     }
     if (session.phase == Restore) return 0;
     dropSnapshot();
-    uint32_t ids[UNIXNU_FP_MAX_IDS], count = 0;
-    if (fpBio(20, 1) || readIds(ids, count) || count != session.count) return EPROTO;
-    for (uint32_t i = 0; i < count; ++i) {
-        bool known = false;
-        for (uint32_t j = 0; j < count; ++j) known |= ids[i] == session.ids[j];
-        if (!known) return EPROTO;
-    }
-    if (nowMs() >= session.deadline) return ETIMEDOUT;
+    if (fpBio(20, 1)) return EIO;
+    int rc = verifyIdentitySet();
+    if (rc) return rc;
     return session.request.operation == UnixnuFpIdentify ? armTouch() : beginEnrollment();
 }
 
@@ -351,19 +363,29 @@ static int stepOperation(UnixnuFpEvent &ev)
     session.phase = Done;
     ev.kind = UnixnuFpNoMatch;
     if (matched != 1) return 0;
-    ev.fid = sheng_fp_get_le32(fpBuffer() + 56);
-    // A successful TA match can omit the optional identifier. Only a unique
-    // owner template makes that result unambiguous. Reject foreign IDs.
-    if (!ev.fid && session.count == 1) ev.fid = session.ids[0];
+    uint32_t fid = sheng_fp_get_le32(fpBuffer() + 56);
+    // A missing ID is unambiguous only for a single enrolled identity.
+    if (!fid && session.count == 1) fid = session.ids[0];
     bool known = false;
     for (uint32_t i = 0; i < session.count; ++i)
-        if (ev.fid && ev.fid == session.ids[i]) known = true;
+        if (fid && fid == session.ids[i]) known = true;
     if (!known) return EPROTO;
     if (fpBio(SHENG_FP_TA_BIO_IDENTIFY_UPDATE)) return EIO;
     if (nowMs() >= session.deadline) return ETIMEDOUT;
+    const uint32_t changed = sheng_fp_get_le32(fpBuffer() + 16);
+    if (changed > 1) return EPROTO;
+    if (changed) {
+        int rc = verifyIdentitySet();
+        if (rc) return rc;
+        const uint64_t matchDeadline = session.deadline;
+        rc = publishChange(ev);
+        if (rc || nowMs() >= matchDeadline) {
+            ev.blob_size = 0;
+            return rc ? rc : ETIMEDOUT;
+        }
+    }
+    ev.fid = fid;
     ev.kind = UnixnuFpMatched;
-    if (sheng_fp_get_le32(fpBuffer() + 16) == 1)
-        return publishChange(ev);
     return 0;
 }
 

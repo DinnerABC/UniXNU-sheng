@@ -727,7 +727,7 @@ result = "Optional owner authorization binds the Gatekeeper response to the FPC 
 [[area.evidence]]
 kind = "source"
 reference = "package/FingerprintOperations.h"
-result = "The board archive tracks the fingerprint session implementation, including exclusive ownership, bounded encrypted database transfers, a 60 ms capture settle interval, template membership checks and cleanup of interrupted enrollment. The probe registers the QTEE UTC listener and reports only command and status codes."
+result = "The board archive tracks the fingerprint session implementation, including exclusive ownership, bounded encrypted database transfers, a 60 ms capture settle interval, template membership checks and cleanup of interrupted enrollment. Before exporting an adaptive match update, the kernel requires an unchanged identity set within the original match deadline. The probe registers the QTEE UTC listener and reports only command and status codes."
 
 [[area.evidence]]
 kind = "source"

@@ -19,6 +19,8 @@ static uint32_t controller = 4;
 static unsigned failCmd, calls, delayMs;
 static uint64_t clockMs;
 static bool added, ignoreDelete;
+static unsigned updateFlag, afterUpdate, catalogDelay, exportDelay;
+static bool updating;
 static unsigned templates, matched, balance, irq, returnedId = 7;
 static uint64_t nowMs() { return clockMs; }
 static int hwIrqRead(void *, uint32_t *v) { *v = irq; return 0; }
@@ -37,14 +39,24 @@ static int sendTaCmdLocked(uint32_t, int32_t &status)
     status = 0;
     if (target == SHENG_FP_TA_TARGET_SENSOR && cmd == SHENG_FP_TA_SENSOR_CHECK_LOST) status = 1;
     if (target == SHENG_FP_TA_TARGET_DB) {
-        if (cmd == 6) sheng_fp_put_le32(memory + 20, 4070);
+        if (cmd == 6) { clockMs += exportDelay; sheng_fp_put_le32(memory + 20, 4070); }
         if (cmd == 14) balance = sheng_fp_get_le32(memory + 28);
         if (cmd == 16 || cmd == 17) {
             balance -= sheng_fp_get_le32(memory + 20);
             status = balance;
         }
     } else if (target == SHENG_FP_TA_TARGET_BIO) {
-        if (cmd == 8) {
+        if (cmd == SHENG_FP_TA_BIO_IDENTIFY_UPDATE) {
+            sheng_fp_put_le32(memory + 16, updateFlag);
+            updating = updateFlag == 1;
+        }
+        if (cmd == 8 && updating) {
+            updating = false;
+            clockMs += catalogDelay;
+            sheng_fp_put_le32(memory + 16, afterUpdate == 1 ? 1 : 2);
+            sheng_fp_put_le32(memory + 24, 9);
+            sheng_fp_put_le32(memory + 28, afterUpdate == 2 ? 42 : afterUpdate == 3 ? 9 : 7);
+        } else if (cmd == 8) {
             sheng_fp_put_le32(memory + 16, templates);
             sheng_fp_put_le32(memory + 24, added ? 8 : 7);
             sheng_fp_put_le32(memory + 28, 9);
@@ -179,6 +191,26 @@ int main()
     cancel();
     templates = 2;
     assert(!load() && capture() == EPROTO);
+    // The owner set may be reordered but cannot shrink, change or repeat.
+    returnedId = 7;
+    updateFlag = 1;
+    assert(!load() && !capture() && ev.kind == UnixnuFpMatched && ev.fid == 7 && ev.blob_size == 4070);
+    cancel();
+    for (afterUpdate = 1; afterUpdate <= 3; ++afterUpdate) {
+        assert(!load() && capture() == EPROTO && !session.owner);
+        assert(ev.kind != UnixnuFpMatched && !ev.fid && !ev.blob_size);
+    }
+    afterUpdate = 0;
+    catalogDelay = 1100;
+    assert(!load() && capture() == ETIMEDOUT && !session.owner && !ev.fid && !ev.blob_size);
+    catalogDelay = 0;
+    exportDelay = 1100;
+    assert(!load() && capture() == ETIMEDOUT && !session.owner && !session.transfer);
+    assert(ev.kind != UnixnuFpMatched && !ev.fid && !ev.blob_size);
+    exportDelay = 0;
+    updateFlag = 2;
+    assert(!load() && capture() == EPROTO && !ev.fid && !ev.blob_size);
+    updateFlag = 0;
     templates = 1;
     returnedId = 42;
     assert(!load() && capture() == EPROTO);
