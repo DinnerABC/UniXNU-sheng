@@ -9,12 +9,13 @@
  *   - IRQ GPIO:   TLMM GPIO 40 (0x28), input, rising-edge / active-high sensor interrupt
  *
  * Scope boundary: on SM8550, SPI image transfer and template matching execute inside QSEE TrustZone (fpctzapp),
- * and macOS native Touch ID (AppleMesa/BiometricKit) requires Apple SEP. This module owns only the REE-side
- * power rail, reset timing, IRQ observation, and read-only status reporting. Host-tested by fingerprint_host.c. */
+ * and macOS native Touch ID (AppleMesa/BiometricKit) requires Apple SEP. This module owns the REE-side
+ * power rail, reset timing, IRQ observation, protocol helpers and status reporting. Host-tested by fingerprint_host.c. */
 #ifndef SHENG_FINGERPRINT_H
 #define SHENG_FINGERPRINT_H
 #include <stddef.h>
 #include <stdint.h>
+#include "FingerprintABI.h"
 #ifdef KERNEL
 #include <libkern/libkern.h>
 #else
@@ -53,10 +54,10 @@ enum {
 };
 
 enum {
-    ShengFpBioIdle = 0,
-    ShengFpBioPending = 1,
-    ShengFpBioReady = 2,
-    ShengFpBioFailed = 3,
+    ShengFpBioIdle = UnixnuFpIdle,
+    ShengFpBioPending = UnixnuFpInitializing,
+    ShengFpBioReady = UnixnuFpReady,
+    ShengFpBioFailed = UnixnuFpFailed,
 };
 
 /* fpcsheng.mbn QSEE command router protocol (verified from stock fpcsheng.mbn PT_LOAD#1 disassembly):
@@ -66,9 +67,10 @@ enum {
 #define SHENG_FP_QSEE_REQ_BYTES     12u
 #define SHENG_FP_QSEE_RSP_BYTES     4u
 #define SHENG_FP_QSEE_CMD_BUF_BYTES 4096u
-#define SHENG_FP_CTL_NAME           "org.unixnu.fingerprint"
+typedef UnixnuFpStatusV1 ShengFpCtlStatus;
+#define SHENG_FP_CTL_NAME UNIXNU_FP_CONTROL
+#define SHENG_FP_CTL_GET_STATUS UNIXNU_FP_GET_STATUS_V1
 #define SHENG_FP_CTL_VERSION        1u
-#define SHENG_FP_CTL_GET_STATUS     1
 #define SHENG_FP_CTL_RESET          2
 #define SHENG_FP_CTL_LOAD_KM        3
 #define SHENG_FP_CTL_SELECT_TA      4
@@ -165,28 +167,10 @@ typedef struct {
     uint32_t bio_state;
     int32_t ta_bio_rc;
     uint32_t auth_key_synced;
+    int32_t key_error;
     char ta_ver[48];
 } ShengFpState;
 
-typedef struct {
-    uint32_t version;
-    int32_t stage;
-    int32_t qsee_stage;
-    uint32_t powered;
-    uint32_t reset_count;
-    uint32_t irq_level;
-    uint32_t irq_edges;
-    uint32_t last_error;
-    int32_t qsee_err;
-    uint32_t qsee_res;
-    uint32_t qsee_ta_obj;
-    uint32_t qsee_fw_bytes;
-    int32_t ta_ver_rc;
-    int32_t ta_sensor_rc;
-    uint32_t cmd_buf_bytes;
-    uint32_t reserved;
-    char ta_ver[48];
-} ShengFpCtlStatus;
 
 typedef struct {
     void *ctx;
@@ -218,7 +202,7 @@ static inline void sheng_fp_pack_qsee_req(uint8_t out[SHENG_FP_QSEE_REQ_BYTES], 
 
 static inline uint32_t sheng_fp_pack_ta_cmd(uint8_t *buf, uint32_t cap, uint32_t target, uint32_t cmd, uint32_t size)
 {
-    if (!buf || size < SHENG_FP_CTL_MIN_CMD_BYTES || size > cap) return 0;
+    if (!buf || size < 8u || size > cap) return 0;
     memset(buf, 0, size);
     sheng_fp_put_le32(buf + 0x00, target);
     sheng_fp_put_le32(buf + 0x04, cmd);
@@ -308,7 +292,7 @@ static inline int sheng_fp_parse_km_auth_key(const uint8_t *rsp, uint32_t rsp_le
     const uint32_t off = sheng_fp_get_le32(rsp + 4);
     const uint32_t len = sheng_fp_get_le32(rsp + 8);
     if (st != 0 || len == 0 || len > SHENG_FP_TA_HW_AUTH_KEY_MAX_BYTES) return -1;
-    if (off > rsp_len || len > rsp_len - off) return -1;
+    if (off < 12u || off > rsp_len || len > rsp_len - off) return -1;
     *key_off_out = off;
     *key_len_out = len;
     return 0;
@@ -354,6 +338,29 @@ static inline int sheng_fp_ctl_parse_rsp_hdr(const uint8_t *hdr, size_t frame_le
     *ta_status_out = status;
     *payload_len_out = payload_len;
     return 0;
+}
+
+static inline void sheng_fp_fill_info(const ShengFpState *st, uint32_t sleeping, UnixnuFpInfo *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->version = UNIXNU_FP_INFO_VERSION;
+    out->size = sizeof(*out);
+    out->capabilities = UNIXNU_FP_CAP_MANAGED_INIT | UNIXNU_FP_CAP_KEY_SYNC |
+                        UNIXNU_FP_CAP_WAIT_TOUCH | UNIXNU_FP_CAP_SLEEP |
+                        UNIXNU_FP_CAP_IDENTIFY | UNIXNU_FP_CAP_ENROLL | UNIXNU_FP_CAP_MANAGE |
+                        UNIXNU_FP_CAP_OWNER_AUTH | UNIXNU_FP_CAP_RENEW | UNIXNU_FP_CAP_EDIT_CATALOG |
+                        UNIXNU_FP_CAP_TAKE_MATCH;
+    if (st->powered) out->state |= UNIXNU_FP_STATE_POWERED;
+    if (st->auth_key_synced) out->state |= UNIXNU_FP_STATE_KEY_READY;
+    if (sleeping) out->state |= UNIXNU_FP_STATE_SLEEPING;
+    if (st->qsee_stage == ShengFpQseeFwMissing) out->state |= UNIXNU_FP_STATE_FW_MISSING;
+    if (st->qsee_stage == -5) out->state |= UNIXNU_FP_STATE_FW_REJECTED;
+    else if (st->qsee_stage < 0 || (st->qsee_stage == ShengFpQseeCmdReady && st->ta_sensor_rc))
+        out->state |= UNIXNU_FP_STATE_DEVICE_ERROR;
+    out->init_state = st->bio_state;
+    if (st->bio_state == ShengFpBioFailed) out->init_error = st->ta_bio_rc;
+    out->key_error = st->key_error;
+    out->max_wait_ms = SHENG_FP_WAIT_IRQ_MAX_MS;
 }
 
 static inline void sheng_fp_fill_ctl_status(const ShengFpState *st, uint32_t cmd_buf_bytes, ShengFpCtlStatus *out)
@@ -504,4 +511,13 @@ static inline int sheng_fp_format_status(const ShengFpState *st, char *buf, size
                     st->qsee_stage, st->qsee_ta_obj, st->qsee_fw_bytes, st->qsee_err, st->qsee_res);
 }
 
+
+static inline int unixnu_fp_valid_request(const UnixnuFpRequest *r)
+{
+    return r && r->operation >= UnixnuFpIdentify && r->operation <= UnixnuFpDelete &&
+           r->timeout_ms && r->timeout_ms <= SHENG_FP_WAIT_IRQ_MAX_MS &&
+           (r->operation == UnixnuFpDelete ? r->fid != 0 : r->fid == 0) &&
+           r->blob_size <= UNIXNU_FP_MAX_BLOB &&
+           (r->blob_size || r->operation == UnixnuFpEnroll || r->operation == UnixnuFpList);
+}
 #endif
