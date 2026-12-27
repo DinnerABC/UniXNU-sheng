@@ -334,6 +334,37 @@ static void test_sic_bat_pid_all_profiles_and_jeita(void) {
     CHECK(out.profile == SHENG_CT_PROFILE_TGAME && out.thermal_level == 0u);
     CHECK(out.fcc_ua <= 4000000u && out.fcc_ua >= 2500000u); /* TGAME tier 6 [2500..4000] mA */
 
+    in.video_foreground = 1u;
+    for (unsigned t = 0; t < 20; ++t) {
+        sheng_ct_step(&st, &in, &out);
+        CHECK(out.profile == SHENG_CT_PROFILE_NORMAL && out.thermal_level != 0u);
+    }
+    in.panel_off = 1u;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.profile == SHENG_CT_PROFILE_CHG_ONLY);
+    in.panel_off = 0u;
+    in.video_foreground = 0u;
+    for (unsigned t = 0; t < 15; ++t) sheng_ct_step(&st, &in, &out);
+    CHECK(out.profile == SHENG_CT_PROFILE_TGAME);
+
+    {
+        ShengCtInput b = {.battery_mc=37300, .quiet_mc=42381, .charger0_mc=51496,
+            .wifi_mc=42798, .cpu_mc=60554, .usb_mc=32141,
+            .board_valid=1, .usb_valid=1, .external=1};
+        ShengCtOutput r = {.virtual_mc=44931, .profile=SHENG_CT_PROFILE_NORMAL};
+        uint8_t hot = 0;
+        CHECK(sheng_ct_budget_only(&b,&r,&hot));
+        b.quiet_mc += 5000;
+        CHECK(!sheng_ct_budget_only(&b,&r,&hot));
+        b.quiet_mc -= 5000; r.virtual_mc=46500;
+        CHECK(!sheng_ct_budget_only(&b,&r,&hot));
+        r.virtual_mc=44931;
+        CHECK(sheng_ct_budget_only(&b,&r,&hot));
+        b.board_valid=0; CHECK(!sheng_ct_budget_only(&b,&r,&hot)); b.board_valid=1;
+        b.usb_valid=0; CHECK(!sheng_ct_budget_only(&b,&r,&hot)); b.usb_valid=1;
+        r.usb_hot=1; CHECK(!sheng_ct_budget_only(&b,&r,&hot)); r.usb_hot=0;
+        b.battery_mc=42000; CHECK(!sheng_ct_budget_only(&b,&r,&hot));
+    }
     /* 4. Pack JEITA backstop overrides cool virtual skin if raw battery >= 45 / 46 / 47 C. */
     sheng_ct_init(&st);
     in.gpu_busy_pm = 0u;
@@ -369,6 +400,10 @@ static void test_sic_bat_pid_all_profiles_and_jeita(void) {
     in.usb_mc = 56000;
     sheng_ct_step(&st, &in, &out);
     CHECK(out.usb_hot == 1u && out.fcc_ua <= 1000000u);
+    in.usb_valid = 0u;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.usb_hot == 1u && out.fcc_ua <= 1000000u);
+    in.usb_valid = 1u;
     in.usb_mc = 55000;
     sheng_ct_step(&st, &in, &out);
     CHECK(out.usb_hot == 0u && out.fcc_ua == 22000000u);
@@ -461,7 +496,45 @@ static void test_thermal_bypass_v2(void) {
     CHECK(st.active == 0u && st.hot_pending == 0u);
 }
 
+static void test_charge_headroom(void) {
+    ShengChargeThermal st;
+    ShengCtInput in = {};
+    ShengCtOutput out = {};
+    sheng_ct_init(&st);
+    in.external = in.board_valid = 1u;
+    in.battery_mc = 33700;
+    in.quiet_mc = 37700;
+    in.cpu_mc = 48827;
+    in.wifi_mc = 38127;
+    in.charger0_mc = 42500;
+    in.dt_ms = 2000;
+    in.max_level = 15;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.virtual_mc == 38750 && out.thermal_level == 9u);
+    CHECK(sheng_ct_cpu_pct(1,0,0,&out) == 75u);
+    CHECK(!sheng_ct_cpu_pct(0,0,0,&out) && !sheng_ct_cpu_pct(1,1,0,&out));
+    CHECK(!sheng_ct_cpu_pct(1,0,1,&out));
+    in.board_valid = 0u;
+    for (int i = 0; i < 2; ++i) {
+        sheng_ct_step(&st, &in, &out);
+        CHECK(out.sensor_fallback && out.thermal_level == 9u);
+    }
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.virtual_mc == 33700 && out.thermal_level == 7u);
+    CHECK(sheng_ct_cpu_pct(1,0,0,&out) == 85u);
+    in.battery_mc = 37500;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(sheng_ct_cpu_pct(1,0,0,&out) == 80u);
+    in.battery_mc = 31500;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(sheng_ct_cpu_pct(1,0,0,&out) == 92u);
+    in.external = 0;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(!sheng_ct_cpu_pct(1,0,0,&out));
+}
+
 int main(void) {
+    test_charge_headroom();
     test_adc5_find_and_scale();
     test_virtual_sensor_and_glitch_filter();
     test_monitor_bat_all_12_steps();

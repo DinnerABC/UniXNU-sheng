@@ -64,7 +64,7 @@ static void test_multisource_fusion_and_hysteresis(void) {
 
     // Nominal baseline.
     set_groups(g, 55000, 58000, 60000, 55000, 52000, 48000);
-    struct thermal_level_ext_input in = {35000, 0, 1000000000ull};
+    struct thermal_level_ext_input in = {35000, 0, 1000000000ull, 0};
     assert(thermal_level_step_multi(&s, &ext, g, 1, ++samples, &in) == THERMAL_LEVEL_NOMINAL);
 
     // Battery pack temperature: 42 C -> Moderate, 45 C -> Heavy, 48 C -> Trapping; 1.5 C hysteresis.
@@ -91,6 +91,22 @@ static void test_multisource_fusion_and_hysteresis(void) {
     assert(thermal_level_step_multi(&s, &ext, g, 1, ++samples, &in) == THERMAL_LEVEL_HEAVY);
     in.charger_level = 15;
     assert(thermal_level_step_multi(&s, &ext, g, 1, ++samples, &in) == THERMAL_LEVEL_TRAPPING);
+    in.budget_ms = 1000;
+    assert(thermal_level_step_multi(&s, &ext, g, 1, ++samples, &in) == THERMAL_LEVEL_HEAVY);
+    in.charger_level = 14;
+    assert(thermal_level_step_multi(&s, &ext, g, 1, ++samples, &in) == THERMAL_LEVEL_HEAVY);
+    assert(ext.crossed[THERMAL_LEVEL_EXT_CHG] == 3);
+    in.now_ns = 7000000000ull;
+    assert(thermal_level_step_multi(&s, &ext, g, 1, ++samples, &in) == THERMAL_LEVEL_TRAPPING);
+    in.budget_ms = 7000;
+    in.batt_mc = 48000;
+    assert(thermal_level_step_multi(&s, &ext, g, 1, ++samples, &in) == THERMAL_LEVEL_TRAPPING);
+    in.batt_mc = 35000;
+    g[THERMAL_GROUP_CPU_D2] = 110000;
+    assert(thermal_level_step_multi(&s, &ext, g, 1, ++samples, &in) == THERMAL_LEVEL_TRAPPING);
+    g[THERMAL_GROUP_CPU_D2] = 60000;
+    assert(thermal_level_step_multi(&s, &ext, g, 0, ++samples, &in) == THERMAL_LEVEL_TRAPPING);
+    in.budget_ms = 0;
     in.charger_level = 5;
     assert(thermal_level_step_multi(&s, &ext, g, 1, ++samples, &in) == THERMAL_LEVEL_NOMINAL);
 
@@ -116,7 +132,7 @@ static void test_sustained_critical_sleeping(void) {
 
     // 1. Brief SoC 108 C spike (< 3 s) must NOT enter SLEEPING and resets timer when cooled.
     set_groups(g, 60000, 60000, 108000, 60000, 60000, 50000);
-    struct thermal_level_ext_input in = {35000, 0, 10000000000ull};
+    struct thermal_level_ext_input in = {35000, 0, 10000000000ull, 0};
     assert(thermal_level_step_multi(&s, &ext, g, 1, ++samples, &in) == THERMAL_LEVEL_HEAVY);
     in.now_ns = 12500000000ull; // +2.5 s
     assert(thermal_level_step_multi(&s, &ext, g, 1, ++samples, &in) == THERMAL_LEVEL_HEAVY);
@@ -309,6 +325,7 @@ extern "C" {
 volatile uint32_t native_thermal_info[9] = {2, 1, 0, 0, 0, 0, 0, 0, 0};
 volatile int32_t native_thermal_now[8] = {50000, 50000, 50000, 50000, 50000, 50000, 50000, 50000};
 volatile int32_t native_battery_stats[16] = {4, 80, 4100, 0, 3200, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+volatile uint64_t sheng_charge_budget_ms = 0;
 volatile int32_t native_charger_stats[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 void sheng_thermal_sample(void) { native_thermal_info[1] = native_thermal_info[1] + 1; }
 }

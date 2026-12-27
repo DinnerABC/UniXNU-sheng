@@ -150,7 +150,7 @@ with tempfile.TemporaryDirectory(prefix='cpufreq-snapshot-host-') as temp:
     run([cxx, '-std=gnu++2b'] + common + ['-Wno-unused-parameter', '-pthread', '-I', str(fake),
          '-I', str(PACKAGE), str(FIXTURE), str(c_object), str(rpmh_object), '-o', str(exe)])
 
-    scenarios = ('disabled', 'lock-failure', 'mode1', 'mode2', 'mode3', 'no-thread', 'mode4',
+    scenarios = ('disabled', 'lock-failure', 'mode1', 'mode2', 'mode3', 'no-thread', 'mode4', 'charge-cap', 'scenes',
                  'lut-full-preserved', 'boost-default-off', 'boost-thermal-gate', 'mem-bcm-completion',
                  'power-policy-lpm', 'panel-off-policy', 'thermal-derating', 'sleep-quiesce',
                  'ack-thermal-policy', 'e-headroom-policy', 'gold-shed-policy', 'desktop-framing-no-choke',

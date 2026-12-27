@@ -75,6 +75,7 @@ extern "C" int host_sysctl_lut_test(void);
 #include "../CpuFreqProbe.cpp"
 
 extern "C" {
+volatile uint64_t sheng_charge_cpu_sample = 0;
 volatile uint32_t native_adreno_method_stats[22][4];
 static uint32_t gAdrenoSubmitExtra = 0;
 static bool gIncrementSubmitOnSleep = false;
@@ -93,6 +94,9 @@ volatile uint32_t native_external_display_active;
 volatile uint32_t sheng_thermal_pressure_level;
 volatile uint32_t sheng_power_mode;
 volatile uint32_t sheng_sched_low_power;
+volatile uint64_t sheng_sched_ui_until;
+volatile uint64_t sheng_frame_until, sheng_video_seen;
+volatile uint32_t sheng_ui_dispatch[4];
 volatile uint32_t sheng_gpu_busy_pm = 450u;
 int sheng_edge_prime_cpu = 7;
 static std::atomic<bool> gHostGpuRenderActive{true};
@@ -642,6 +646,95 @@ static int noThreadTest() {
     cleanup();
     return 0;
 }
+static int sceneTest() {
+    initWindows();
+    configure(4, 0, 0);
+    gBootArgs[3] = 200;
+    gBootArgs[4] = 120;
+    sheng_cpufreq_probe();
+    sheng_cpu_app_exec("/bin/sh");
+    sheng_cpu_app_exec("/Applications/A.app/Contents/MacOS/tools/helper");
+    CHECK(gAppExecSerial == 0);
+    gBusySchedule.assign(140, {0,0,0,0,0,0,0,0});
+    gIncrementSubmitOnSleep = true;
+    gOnSleepStep = [](size_t step) {
+        if (step < 4) native_hid_input_events[6] = native_hid_input_events[6] + 1;
+        if (step == 4) sheng_cpu_app_exec("/Applications/A.app/Contents/MacOS/A");
+        if (step == 5) gIncrementSubmitOnSleep = false;
+    };
+    gSleepCalls = 0;
+    gBusySchedule.resize(4);
+    try { governorThread(nullptr,0); } catch (const StopSampler &) {}
+    CHECK(gSnapshot.scene == 2u);
+    CHECK(sheng_sched_ui_until > mach_absolute_time());
+    gOnSleepStep = [](size_t step) {
+        if (!step) native_hid_input_events[6] = native_hid_input_events[6] + 1;
+        if (step == 1) sheng_cpu_app_exec("/Applications/A.app/Contents/MacOS/A");
+    };
+    gIncrementSubmitOnSleep = false;
+    gSleepCalls = 0;
+    try { governorThread(nullptr,0); } catch (const StopSampler &) {}
+    CHECK(gSnapshot.scene == 3u && gSnapshot.launches == 1u);
+    CHECK(sheng_sched_ui_until > mach_absolute_time());
+    CHECK(gSnapshot.domain[2].voteKHz == 768000);
+    gBusySchedule.resize(140);
+    gSleepCalls = 0;
+    try { governorThread(nullptr,0); } catch (const StopSampler &) {}
+    CHECK(gSnapshot.scene == 0u && gSnapshot.launches == 1u);
+    CHECK(sheng_sched_ui_until == 0);
+    return 0;
+}
+
+static int chargeCapTest() {
+    const uint64_t sample = (100ull << 8) | 75u;
+    CHECK(chargeCpuPct(sample, 100, false) == 75u);
+    const auto tiered = sample | (11ull << 56);
+    CHECK(chargeCpuPct(tiered, 6099, false) == 75u && !chargeCpuPct(tiered, 6100, false));
+    ShengThermalBoostSnapshot snap = {};
+    snap.gpu_mc = snap.mem_mc = 50000;
+    for (auto &mc : snap.cpu_mc) mc = 60000;
+    uint64_t start = 0;
+    CHECK(!chargeBurst(start, 50, false) && chargeBurst(start, 100, true));
+    CHECK(chargeBurst(start, 699, true) && !chargeBurst(start, 700, true));
+    CHECK(!chargeBurst(start, 1299, true) && chargeBurst(start, 1300, true));
+    CHECK(!chargeBurst(start, 1310, false));
+    const unsigned normal[] = {0,0,0,95,95,95,95,90,90,85,85,85,80,80,75,75};
+    for (unsigned t=3; t<=15; ++t) {
+        unsigned base = t<7 ? 92 : t==7 ? 85 : t==8 ? 80 : 75;
+        CHECK(chargeInteractiveCap(base,t,false,true,snap)==normal[t]);
+        CHECK(chargeInteractiveCap(base,t,true,true,snap)==normal[t]+5);
+        CHECK(chargeInteractiveCap(base,t,true,false,snap)==base);
+    }
+    CHECK(chargeInteractiveCap(75,0,true,true,snap)==75 && chargeInteractiveCap(75,16,true,true,snap)==75);
+    CHECK(!chargeInteractiveCap(0,9,true,true,snap));
+    snap.cpu_mc[2]=90000;
+    CHECK(chargeInteractiveCap(75,9,true,true,snap)==75);
+    snap.cpu_mc[2]=80000; snap.gpu_mc=85000;
+    CHECK(chargeInteractiveCap(75,9,true,true,snap)==75);
+    snap.gpu_mc=60000; snap.mem_mc=kThermalNone;
+    CHECK(chargeInteractiveCap(75,9,true,true,snap)==75);
+    snap.mem_mc=50000; snap.lmh_pending[2]=1;
+    CHECK(chargeInteractiveCap(75,9,true,true,snap)==75);
+    CHECK(!chargeCpuPct(sample, 99, false) && !chargeCpuPct(sample, 6100, false));
+    CHECK(!chargeCpuPct(sample, 101, true) && !chargeCpuPct(0, 101, false));
+    initWindows();
+    configure(4, 0, 0);
+    sheng_cpufreq_probe();
+    gBusySchedule = {{1000,1000,1000,1000,1000,1000,1000,1000}};
+    sheng_charge_cpu_sample = ((nsForRaw(gAbsTime.load()) / 1000000ull) << 8) | 75u;
+    gSleepCalls = 0;
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    const auto text = snapshot();
+    CHECK(field(lineFor(text, "version="), "charge_cap_pct") == 75u);
+    for (unsigned d = 0; d < 3; ++d) {
+        const auto row = lineFor(text, "d" + std::to_string(d) + " ");
+        CHECK(field(row,"vote_valid") == 1);
+        CHECK(d ? field(row,"vote_khz") <= 576000 : field(row,"vote_khz") > 576000);
+    }
+    return 0;
+}
+
 static int mode4Test() {
     initWindows();
     configure(4, 600, 500);
@@ -2837,6 +2930,8 @@ int main(int argc, char **argv) {
     else if (scenario == "mode2") result = mode2Test();
     else if (scenario == "mode3") result = mode3Test();
     else if (scenario == "no-thread") result = noThreadTest();
+    else if (scenario == "scenes") result = sceneTest();
+    else if (scenario == "charge-cap") result = chargeCapTest();
     else if (scenario == "mode4") result = mode4Test();
     else if (scenario == "lut-full-preserved") result = fullLutPreservedTest();
     else if (scenario == "boost-default-off") result = boostDefaultOffTest();

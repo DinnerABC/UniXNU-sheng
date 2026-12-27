@@ -79,6 +79,7 @@ typedef struct {
     uint8_t usb_valid;     /* 1 when usb_mc is valid */
     uint8_t external;      /* 1 when external power is connected */
     uint8_t panel_off;     /* 1 when display panel is off */
+    uint8_t video_foreground; /* recent focal video application main or renderer */
     uint32_t gpu_busy_pm;  /* 0..1000 GPU busy per-mille */
     uint32_t dt_ms;        /* elapsed ms since previous step */
     uint32_t max_level;    /* ADSP BATT_CHG_CTRL_LIM_MAX (clamped to <= 15) */
@@ -89,6 +90,7 @@ typedef struct {
     uint8_t profile;            /* SHENG_CT_PROFILE_* */
     uint8_t has_virtual;
     uint8_t sensor_fallback;    /* 1 when virtual fell back to battery_mc */
+    uint8_t board_hold_ticks; /* brief ADC dropout after a valid board sample */
     uint8_t glitch_streak;
     uint8_t sic_hist_valid;
     uint8_t jeita_tier;         /* 0..3 pack JEITA backstop tier */
@@ -212,6 +214,13 @@ static inline uint8_t sheng_ct_select_profile(ShengChargeThermal *st, const Shen
         st->game_exit_ms = 0u;
         return SHENG_CT_PROFILE_CHG_ONLY;
     }
+    /* Playback can sustain game-like GPU utilization. Keep stock screen-on
+     * monitor, SIC, JEITA and USB protection for the recognized video app. */
+    if (in->video_foreground) {
+        st->game_enter_ms = 0u;
+        st->game_exit_ms = 0u;
+        return SHENG_CT_PROFILE_NORMAL;
+    }
     if (st->profile == SHENG_CT_PROFILE_TGAME) {
         if (in->gpu_busy_pm < SHENG_CT_TGAME_GPU_EXIT_PM) {
             st->game_exit_ms += dt;
@@ -296,6 +305,36 @@ static inline uint32_t sheng_ct_quantize_fcc(uint32_t ua, uint32_t min_ua, uint3
     return q;
 }
 
+/* A charger vote is not a die-temperature reading. Only qualify fresh
+ * screen-on samples. Retain the conservative path on missing ADC, pack or
+ * connector warnings, or a hot skin estimate (48 C, clear below 46 C).
+ * Check the unfiltered estimate too, before the single-glitch hold. */
+static inline int sheng_ct_budget_only(const ShengCtInput *in, const ShengCtOutput *out,
+                                      uint8_t *skin_hot)
+{
+    if (!in->external) { *skin_hot = 0; return 0; }
+    if (!in->board_valid || !in->usb_valid || in->battery_mc == SHENG_CT_TEMP_NONE ||
+        out->virtual_mc == SHENG_CT_TEMP_NONE || out->sensor_fallback) return 0;
+    const int32_t raw = sheng_ct_virtual_raw_mc(in, 0);
+    if (raw >= 48000 || out->virtual_mc >= 48000) *skin_hot = 1;
+    else if (raw < 46000 && out->virtual_mc < 46000) *skin_hot = 0;
+    return !*skin_hot && !in->panel_off && out->profile == SHENG_CT_PROFILE_NORMAL &&
+        in->battery_mc > 0 && in->battery_mc < 42000 && !out->jeita_tier &&
+        !out->usb_hot && in->usb_mc < 60000;
+}
+
+/* Reserve thermal headroom for charging without changing any ADSP current limits.
+ * Zero leaves the governor unchanged. Use the existing monitor hysteresis. */
+static inline uint32_t sheng_ct_cpu_pct(int charging, int full, int panel_off, const ShengCtOutput *out)
+{
+    if (!charging || full || panel_off || out->profile != SHENG_CT_PROFILE_NORMAL ||
+        out->virtual_mc == SHENG_CT_TEMP_NONE || out->thermal_level < 3u) return 0u;
+    if (out->thermal_level >= 9u) return 75u;
+    if (out->thermal_level >= 8u) return 80u;
+    if (out->thermal_level >= 7u) return 85u;
+    return 92u;
+}
+
 /* Advance charging thermal controller by one tick (2 s while externally powered). */
 static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in, ShengCtOutput *out)
 {
@@ -324,8 +363,15 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
 
     /* Update [VIRTUAL-SENSOR] with 10 C glitch filter. */
     uint8_t fallback = 0u;
-    const int32_t raw_virtual = sheng_ct_virtual_raw_mc(in, &fallback);
+    int32_t raw_virtual = sheng_ct_virtual_raw_mc(in, &fallback);
     if (raw_virtual == SHENG_CT_TEMP_NONE) return;
+    /* A cooler battery-only sample can falsely clear the monitor hysteresis.
+     * Bridge at most two missing board samples, never suppress a hotter reading. */
+    if (!fallback) st->board_hold_ticks = 2u;
+    else if (st->board_hold_ticks) {
+        --st->board_hold_ticks;
+        if (raw_virtual < st->virtual_mc) raw_virtual = st->virtual_mc;
+    }
     if (st->has_virtual) {
         int32_t diff = raw_virtual - st->virtual_mc;
         if (diff < 0) diff = -diff;
@@ -416,9 +462,7 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
     if (in->usb_valid) {
         if (in->usb_mc >= 60000) st->usb_hot = 1u;
         else if (in->usb_mc <= 55000) st->usb_hot = 0u;
-    } else {
-        st->usb_hot = 0u;
-    }
+    } /* Only a valid cool sample may clear a hot connector while attached. */
 
     uint32_t eff_fcc = st->sic_fcc_ua;
     if (st->jeita_tier >= 3u) {

@@ -54,6 +54,7 @@ void sheng_thermal_level_static_init(void) __asm__("__GLOBAL__sub_I_ThermalLevel
 volatile int32_t native_thermal_level_state;
 // Live fused OSThermalPressureLevel (0..4) for thermal pressure consumers.
 volatile uint32_t sheng_thermal_pressure_level;
+extern volatile uint64_t sheng_charge_budget_ms __attribute__((weak_import));
 void sheng_thermal_level_probe(void);
 void sheng_thermal_level_tick(void);
 unsigned sheng_thermal_level_row(char *row, unsigned size);
@@ -157,7 +158,9 @@ unsigned currentLevel(bool sampleProbe) {
         samples = native_thermal_info[1];
         if (sampled) for (unsigned g = 0; g < THERMAL_GROUPS; ++g) groups[g] = native_thermal_now[g];
     }
-    thermal_level_ext_input extIn = {THERMAL_NONE, THERMAL_NONE, nowNs};
+    thermal_level_ext_input extIn = {THERMAL_NONE, THERMAL_NONE, nowNs, 0};
+    if (&sheng_charge_budget_ms)
+        extIn.budget_ms = __atomic_load_n(&sheng_charge_budget_ms, __ATOMIC_ACQUIRE);
     if (&native_battery_stats[0]) {
         extIn.batt_mc = thermal_level_batt_mc_from_stats(
             native_battery_stats[0], native_battery_stats[5], native_battery_stats[4]);

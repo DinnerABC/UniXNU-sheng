@@ -248,10 +248,20 @@ static const struct thermal_level_trip thermal_level_other_trips[THERMAL_LEVEL_T
 static const struct thermal_level_trip thermal_level_batt_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{42000, 1500}, {45000, 1500}, {48000, 1500}};
 static const struct thermal_level_trip thermal_level_chg_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{8, 2}, {12, 2}, {15, 2}};
 
+/* Never infer system Trapping from a qualified charger budget alone.
+ * Keep raw hysteresis for fallback. Three missed 2-second ticks invalidate it. */
+static inline int thermal_level_budget_valid(uint64_t sample_ms, uint64_t now_ns, int32_t batt_mc)
+{
+    const uint64_t ms = now_ns / 1000000u;
+    return sample_ms && ms >= sample_ms && ms - sample_ms < 6000u &&
+        batt_mc > 0 && batt_mc < 42000;
+}
+
 struct thermal_level_ext_input {
     int32_t batt_mc;        /* battery pack temperature in millidegrees C, or THERMAL_NONE */
     int32_t charger_level;  /* charger BmThermalLevel (>= 0), or THERMAL_NONE (< 0) */
     uint64_t now_ns;        /* monotonic timestamp in nanoseconds */
+    uint64_t budget_ms;     /* zero retains the original charger fallback */
 };
 
 struct thermal_level_ext_state {
@@ -331,8 +341,15 @@ static inline unsigned thermal_level_step_multi(
     ext->crossed[THERMAL_LEVEL_EXT_BATT] = (uint8_t)thermal_level_input(ext->crossed[THERMAL_LEVEL_EXT_BATT], batt_mc, thermal_level_batt_trips);
     ext->crossed[THERMAL_LEVEL_EXT_CHG] = (uint8_t)thermal_level_input(ext->crossed[THERMAL_LEVEL_EXT_CHG], chg_lvl, thermal_level_chg_trips);
 
-    for (unsigned i = 0; i < THERMAL_LEVEL_EXT_SOURCES; ++i)
-        if (ext->crossed[i] > level) level = ext->crossed[i];
+    for (unsigned i = 0; i < THERMAL_LEVEL_EXT_SOURCES; ++i) {
+        unsigned contribution = ext->crossed[i];
+        if (i == THERMAL_LEVEL_EXT_CHG && contribution > THERMAL_LEVEL_HEAVY &&
+            soc_usable && chg_lvl <= 15 && in &&
+            thermal_level_budget_valid(in->budget_ms, in->now_ns, batt_mc)) {
+            contribution = THERMAL_LEVEL_HEAVY;
+        }
+        if (contribution > level) level = contribution;
+    }
 
     int32_t soc_max_mc = THERMAL_NONE;
     if (soc_usable) {

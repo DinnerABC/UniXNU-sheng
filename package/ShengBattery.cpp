@@ -47,6 +47,7 @@ extern "C" {
 extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern "C" volatile uint32_t sheng_gpu_busy_pm __attribute__((weak_import));
+extern "C" volatile uint64_t sheng_video_seen __attribute__((weak_import));
 extern "C" {volatile int32_t sheng_battery_ac_connected = -1;}
 
 extern "C" void sheng_touch_charger_changed(int) __attribute__((weak_import));
@@ -92,6 +93,14 @@ extern "C" {volatile int32_t native_charger_auth_stats[32];}
 // [8] applied_fcc_ma, [9] acked_fcc_ma, [10] thermal_sets, [11] fcc_sets,
 // [12] thermal_result, [13] fcc_result, [14] adc5_faults, [15] ct_ticks.
 extern "C" {volatile int32_t native_charge_thermal_stats[16];}
+// Single atomic sample: qualified tier [63:56], monotonic ms [55:8], fallback CPU ceiling [7:0].
+extern "C" {volatile uint64_t sheng_charge_cpu_sample = 0;}
+// Monotonic milliseconds of the last qualified sample, zero on invalidation.
+extern "C" {volatile uint64_t sheng_charge_budget_ms = 0;}
+static void clearChargeCpuSample() {
+    __atomic_store_n(&sheng_charge_budget_ms, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&sheng_charge_cpu_sample, 0ull, __ATOMIC_RELEASE);
+}
 
 #define SHENG_BAT_DC __attribute__((section("__DATA_CONST,__const")))
 
@@ -152,6 +161,7 @@ class ShengBattery : public IOPMPowerSource {
     ShengChargeThermal chargeThermal = {};
     IOTimerEventSource *chargeThermalTimer = nullptr;
     uint64_t lastCtMs = 0;
+    uint8_t budgetSkinHot = 0;
     uint32_t adc5FaultTotal = 0, ctTicks = 0;
     uint8_t lastCtProfile = 0xffu, lastCtLevel = 0xffu;
     uint32_t lastCtFccMa = 0xffffffffu;
@@ -518,6 +528,7 @@ class ShengBattery : public IOPMPowerSource {
         if (chargeThermal.active) flags |= 1u << 2;
         if (chargeThermal.sensor_fallback) flags |= 1u << 3;
         if (chargeThermal.usb_hot) flags |= 1u << 4;
+        if (__atomic_load_n(&sheng_charge_budget_ms, __ATOMIC_ACQUIRE)) flags |= 1u << 5;
         flags |= ((uint32_t)chargeThermal.profile & 0x3u) << 8;
         flags |= ((uint32_t)chargeThermal.jeita_tier & 0x3u) << 10;
         flags |= ((uint32_t)chargeThermal.applied_level & 0xfu) << 12;
@@ -573,9 +584,9 @@ class ShengBattery : public IOPMPowerSource {
         in.dt_ms = dtMs;
         in.max_level = sheng_battmgr_thermal_level_max(&bm);
 
+        ShengBatterySnapshot s = {};
         if (externalConnected) {
             ensureAdc5();
-            ShengBatterySnapshot s;
             sheng_battmgr_snapshot(&bm, &s);
             if (s.temperature_valid) in.battery_mc = (int32_t)s.temperature * 10;
             if (adc5Dev.ready) {
@@ -598,6 +609,15 @@ class ShengBattery : public IOPMPowerSource {
             in.panel_off = panelOff ? 1u : 0u;
             in.gpu_busy_pm = (&sheng_gpu_busy_pm != nullptr)
                              ? __atomic_load_n(&sheng_gpu_busy_pm, __ATOMIC_RELAXED) : 0u;
+            if (&sheng_video_seen) {
+                const uint64_t seen = __atomic_load_n(&sheng_video_seen, __ATOMIC_RELAXED);
+                const uint64_t at = mach_absolute_time();
+                uint64_t age = 0;
+                if (seen && at >= seen) {
+                    absolutetime_to_nanoseconds(at - seen, &age);
+                    in.video_foreground = age < 3000000000ull;
+                }
+            }
             ctTicks++;
         } else {
             lastBoardTherms = {};
@@ -605,6 +625,12 @@ class ShengBattery : public IOPMPowerSource {
 
         ShengCtOutput out = {};
         sheng_ct_step(&chargeThermal, &in, &out);
+        const bool budgetOnly = sheng_ct_budget_only(&in, &out, &budgetSkinHot);
+        __atomic_store_n(&sheng_charge_budget_ms, budgetOnly ? now : 0ull, __ATOMIC_RELEASE);
+        const uint32_t pct = sheng_ct_cpu_pct(s.charging, s.fully_charged, in.panel_off, &out);
+        const uint64_t tier = budgetOnly && out.thermal_level <= 15u ? out.thermal_level : 0u;
+        const uint64_t sample = (tier << 56) | ((now & 0xffffffffffffull) << 8) | pct;
+        __atomic_store_n(&sheng_charge_cpu_sample, pct ? sample : 0ull, __ATOMIC_RELEASE);
         if (out.write_due) {
             sheng_battmgr_set_thermal_level(&bm, (int)out.thermal_level);
             sheng_battmgr_set_fcc_ua(&bm, out.fcc_ua);
@@ -773,6 +799,9 @@ class ShengBattery : public IOPMPowerSource {
         syncChargeLimit();
         ShengBatterySnapshot s;
         sheng_battmgr_snapshot(&bm, &s);
+        if (!s.external_known || !s.external) clearChargeCpuSample();
+        else if (!s.charging || s.fully_charged)
+            __atomic_store_n(&sheng_charge_cpu_sample, 0ull, __ATOMIC_RELEASE);
         int debouncedExternal = s.external;
         const int debounceState = sheng_battmgr_ac_debounce(
             &acDebounce, s.external_known, s.external,
@@ -1009,6 +1038,7 @@ class ShengBattery : public IOPMPowerSource {
                 if (self->chargeThermalTimer) self->chargeThermalTimer->cancelTimeout();
                 self->chargeThermalArmed = false;
                 self->lastCtMs = 0;
+                clearChargeCpuSample();
                 sheng_ct_init(&self->chargeThermal);
                 self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
                 self->lastSmartChgMode = self->lastSmartChgPct = 0;
@@ -1069,6 +1099,7 @@ class ShengBattery : public IOPMPowerSource {
                 if (self->chargeThermalTimer) self->chargeThermalTimer->cancelTimeout();
                 self->chargeThermalArmed = false;
                 self->lastCtMs = 0;
+                clearChargeCpuSample();
                 sheng_ct_init(&self->chargeThermal);
                 self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
                 self->lastSmartChgMode = self->lastSmartChgPct = 0;
@@ -1084,6 +1115,7 @@ class ShengBattery : public IOPMPowerSource {
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (__atomic_exchange_n(&self->sleepPending, 0u, __ATOMIC_ACQ_REL)) {
+            clearChargeCpuSample();
             self->systemSleeping = true;
             self->updateChargeThermalTimer(false);
         }

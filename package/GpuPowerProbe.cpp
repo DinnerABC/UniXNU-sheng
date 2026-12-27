@@ -65,6 +65,7 @@
 #include <string.h>
 extern "C" {
 #include "GpuPowerBoard.h"
+void sheng_cpu_app_exec(const char *) __attribute__((weak_import));
 }
 
 #include "NativeAdrenoGmuContext.h"
@@ -1963,8 +1964,9 @@ extern "C" void vnode_putname(const char *name);
 volatile uint32_t gExecTotal, gExecDaemon;
 char gExecNames[6][9];
 volatile void *gExecListener;
-int execObserver(void *, void *, unsigned action, uintptr_t vnode, uintptr_t, uintptr_t, uintptr_t) {
+int execObserver(void *, void *, unsigned action, uintptr_t vnode, uintptr_t path, uintptr_t, uintptr_t) {
     if (action != 6 /* KAUTH_FILEOP_EXEC */ || !vnode) return 3;   // KAUTH_RESULT_DEFER
+    if (path && &sheng_cpu_app_exec) sheng_cpu_app_exec(reinterpret_cast<const char *>(path));
     const char *name = vnode_getname(reinterpret_cast<void *>(vnode));
     if (name) {
         if (!strncmp(name, "adrenoprobed", 12)) gExecDaemon = gExecDaemon + 1;

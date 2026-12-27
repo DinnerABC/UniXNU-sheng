@@ -22,11 +22,11 @@
 // non-turbo level (or the cap). The XNU CPU numbers follow the DTS cpu order: cpus 0-2 are the A510 cores (domain 0, the E cluster),
 // cpus 3-6 the A715/A710 cores (domain 1), cpu 7 the X3 (domain 2).
 // Touch boost: when the touch report count moves, the P domains (1, 2) hold their highest allowed level until
-// `cpufreq-boost-ms=<ms>` (default 1000, 0 = off) after the last report, so an app launch or a scroll starts at full speed
+// `cpufreq-boost-ms=<ms>` (default 200, 0 = off) after the last report, so an app launch or a scroll starts at full speed
 // instead of ramping by 1.25x per window. Outside a boost the P domains stop at the lowest level at or above half their highest
 // one, and go lower only after 12 windows in a row under 10 % busy.
 // Frame floor: GPU submits (NativeAdreno's submit count) in 2 of the last 4 windows keep every domain at or above
-// `cpufreq-frame-pct=<n>` (default 60) % of its highest level for `cpufreq-frame-ms=<ms>` (default 300, 0 = off), the E
+// `cpufreq-frame-pct=<n>` (default 60) % of its highest level for `cpufreq-frame-ms=<ms>` (default 120, 0 = off), the E
 // domain included: the render server also runs on the A510 cores (i566 profile: 23 % of backboardd's samples on cpus 0-2) and they
 // sat at 307 MHz. i565 held the P domains at the top during frames and counted a domain's busy share as the sum of its CPUs: d1 then
 // never left 2803 MHz (99 % busy), so both are gone; a touch still holds the P domains at the top.
@@ -84,8 +84,13 @@ extern volatile uint32_t native_thermal_lmh[3][8] __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t native_external_display_active __attribute__((weak_import));
+extern volatile uint64_t sheng_charge_cpu_sample __attribute__((weak_import));
 extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
 extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
+extern volatile uint64_t sheng_sched_ui_until __attribute__((weak_import));
+extern volatile uint64_t sheng_frame_until __attribute__((weak_import));
+extern volatile uint64_t sheng_video_seen __attribute__((weak_import));
+extern volatile uint32_t sheng_ui_dispatch[4] __attribute__((weak_import));
 extern volatile uint32_t sheng_gpu_busy_pm __attribute__((weak_import));
 extern void sheng_wifi_awdl_panel_power(int on) __attribute__((weak_import));
 extern int sheng_edge_prime_cpu __attribute__((weak_import));
@@ -100,6 +105,23 @@ uint64_t sheng_cpu_idle_mach(int cpu);
 }
 static_assert(sizeof(native_cpufreq_rec) == 32, "cpufreq record");
 enum {kCpuFreqRing = 32768};   // BootDiagExport.c CpuFreqRing
+
+// Only direct app executables. Ignore nested helpers, XPC services and command-line tools.
+// The fileop path is borrowed for this callback only.
+static uint32_t gAppExecSerial;
+extern "C" void sheng_cpu_app_exec(const char *path) {
+    if (!path || *path != '/') return;
+    const char *leaf = path;
+    while (*leaf) {
+        if (*leaf == '.' && !strncmp(leaf, ".app/Contents/MacOS/", 20)) break;
+        ++leaf;
+    }
+    if (!*leaf) return;
+    leaf += 20;
+    if (!*leaf) return;
+    for (; *leaf; ++leaf) if (*leaf == '/') return;
+    __atomic_add_fetch(&gAppExecSerial, 1u, __ATOMIC_RELAXED);
+}
 
 namespace {
 #ifdef __APPLE__
@@ -350,10 +372,37 @@ struct MemBcmSnapshot {
     uint32_t enabled, ready, tier, mc0Vote, sh0Vote, acvVote, mc0Unit, sh0Unit, sends;
     uint32_t wantTier, capTier, clamps, fails;
 };
+// Ignore a stopped battery timer after three missed 2 s intervals.
+static uint32_t chargeCpuPct(uint64_t sample, uint64_t nowMs, bool panelOff) {
+    const uint64_t stamp = (sample >> 8) & 0xffffffffffffull;
+    const uint32_t pct = sample & 255u;
+    return !panelOff && stamp <= nowMs && nowMs - stamp < 6000u &&
+           pct >= 75u && pct < 100u ? pct : 0u;
+}
+// A sustained stream of HID reports cannot renew the 600 ms burst continuously.
+static bool chargeBurst(uint64_t &start, uint64_t ms, bool input) {
+    if (start && (ms < start || ms - start >= 1200u)) start = 0;
+    if (!input || !ms) return false;
+    if (!start) start = ms;
+    return ms - start < 600u;
+}
+static uint32_t chargeInteractiveCap(uint32_t base, uint32_t tier, bool burst,
+                                     bool allowed, const ShengThermalBoostSnapshot &s) {
+    if (!base || !allowed || tier < 3 || tier > 15 || s.over_any ||
+        s.gpu_mc <= 0 || s.gpu_mc >= 85000 || s.mem_mc <= 0 || s.mem_mc >= 90000)
+        return base;
+    for (unsigned i = 0; i < 3; ++i)
+        if (s.cpu_mc[i] <= 0 || s.cpu_mc[i] >= 90000 || s.lmh_pending[i] == 1u) return base;
+    if (tier <= 6) return burst ? 100u : 95u;
+    if (tier <= 8) return burst ? 95u : 90u;
+    if (tier <= 11) return burst ? 90u : 85u;
+    if (tier <= 13) return burst ? 85u : 80u;
+    return burst ? 80u : 75u;
+}
 struct CpuSnapshot {
     uint64_t sequence, sampleNs, intervalNs;
     uint32_t mode, busyValid, flags, cpuBusyPm[kCpus];
-    uint32_t powerMode, panelOff, thermalLevel;
+    uint32_t powerMode, panelOff, thermalLevel, chargePct, scene, launches;
     DomainSnapshot domain[3];
     L3Snapshot l3;
     MemBcmSnapshot memBcm;
@@ -823,6 +872,9 @@ sheng_cpufreq_policy currentPolicy(uint32_t thermalLevelOverride = UINT32_MAX) {
 }
 
 void quiesceForSleep() {
+    if (&sheng_frame_until) __atomic_store_n(&sheng_frame_until, 0ull, __ATOMIC_RELEASE);
+    if (&sheng_video_seen) __atomic_store_n(&sheng_video_seen, 0ull, __ATOMIC_RELAXED);
+    if (&sheng_sched_ui_until) __atomic_store_n(&sheng_sched_ui_until, 0ull, __ATOMIC_RELEASE);
     if (!gMode || !gLock) return;
     IOLockLock(gLock);
     for (unsigned d = 0; d < 3; ++d) {
@@ -931,6 +983,16 @@ void governorThread(void *, wait_result_t) {
     };
     uint32_t hidCount = hidActivity();
     uint64_t frameAbs = 0, frameEnd = 0;
+    uint64_t lastInput = 0, launchStart = 0, scrollEnd = 0;
+    uint64_t repeatAbs = 0, launchAbs = 0, inputAgeAbs = 0, scrollAbs = 0;
+    nanoseconds_to_absolutetime(100000000ull, &repeatAbs);
+    nanoseconds_to_absolutetime(600000000ull, &launchAbs);
+    nanoseconds_to_absolutetime(2000000000ull, &inputAgeAbs);
+    nanoseconds_to_absolutetime(260000000ull, &scrollAbs);
+    uint32_t seenExec = __atomic_load_n(&gAppExecSerial, __ATOMIC_RELAXED);
+    uint32_t launches = 0;
+    uint64_t chargeBurstStartMs = 0;
+
     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
     // Track all GPU submit methods (Method 5/19/21 via exported helper when linked, else [5]+[19]+[21]).
     auto gpuSubmitCount = [&]() -> uint32_t {
@@ -966,6 +1028,8 @@ void governorThread(void *, wait_result_t) {
     for (;;) {
         if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) {
             if (!wasSleeping) {
+                chargeBurstStartMs = 0;
+                lastInput = launchStart = scrollEnd = boostEnd = frameEnd = 0;
                 quiesceForSleep();
                 curRecMask = __atomic_load_n(&gAppliedRecMask, __ATOMIC_ACQUIRE);
                 curPsciParkedMask = 0u;
@@ -1034,6 +1098,8 @@ void governorThread(void *, wait_result_t) {
         const uint32_t nowHid = hidActivity();
         if (nowHid != hidCount) {
             hidCount = nowHid;
+            if (lastInput && t - lastInput <= repeatAbs) scrollEnd = t + scrollAbs;
+            lastInput = t;
             const uint64_t hidSpan = policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL ? boostAbs : gentleBoostAbs;
             if (policy.hid_boost_mode != SHENG_CPUFREQ_HID_NONE && hidSpan) {
                 if (t >= boostEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
@@ -1057,7 +1123,27 @@ void governorThread(void *, wait_result_t) {
         const bool framing = policy.allow_framing != 0 && t < frameEnd;
         if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
         const bool boost = policy.hid_boost_mode != SHENG_CPUFREQ_HID_NONE && t < boostEnd;
-        active = framing || boost;
+        // Approximate a scroll by repeated HID input with ongoing frame submissions.
+        const uint32_t execSerial = __atomic_load_n(&gAppExecSerial, __ATOMIC_RELAXED);
+        const bool interactive = !panelOff && policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL;
+        if (!interactive) lastInput = launchStart = scrollEnd = 0;
+        if (interactive && execSerial != seenExec && lastInput && t - lastInput <= inputAgeAbs &&
+            (!launchStart || t - launchStart >= launchAbs)) {
+            launchStart = t;
+            lastInput = 0;
+            ++launches;
+        }
+        seenExec = execSerial;
+        const bool launching = launchStart && t - launchStart < launchAbs;
+        const bool scrolling = interactive && framing && t < scrollEnd && !launching;
+        // Placement only. Never extend a vote or treat passive frames as input.
+        if (&sheng_sched_ui_until) {
+            const uint64_t until = !interactive || policy.sched_low_power ? 0 :
+                launching ? launchStart + launchAbs :
+                scrolling ? (scrollEnd < frameEnd ? scrollEnd : frameEnd) : boost ? boostEnd : 0;
+            __atomic_store_n(&sheng_sched_ui_until, until, __ATOMIC_RELEASE);
+        }
+        active = framing || boost || launching;
         uint64_t busy[3] = {};   // per mille of the busiest CPU
         uint32_t cpuBusy[kCpus] = {};
         uint32_t maxBusyPm = 0;
@@ -1074,12 +1160,22 @@ void governorThread(void *, wait_result_t) {
         }
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(dt, &ns);
+        if (&sheng_frame_until) {
+            const bool demand = interactive && framing && !policy.sched_low_power &&
+                (busy[1] >= 850u || busy[2] >= 850u);
+            __atomic_store_n(&sheng_frame_until, demand ? frameEnd : 0ull, __ATOMIC_RELEASE);
+        }
         winNs += ns;
         native_cpufreq_rec rec = {};
         rec.abs = t;
         rec.flags = (boost ? 1 : 0) | (framing ? 2 : 0);
         IOLockLock(gLock);
         snapshotBegin(t, ns, cpuBusy, rec.flags);
+        gSnapshot.scene = launching ? 3u : scrolling ? 2u : boost ? 1u : 0u;
+        gSnapshot.launches = launches;
+        const uint64_t chargeSample = &sheng_charge_cpu_sample ?
+            __atomic_load_n(&sheng_charge_cpu_sample, __ATOMIC_ACQUIRE) : 0ull;
+        gSnapshot.chargePct = chargeCpuPct(chargeSample, gSnapshot.sampleNs / 1000000ull, panelOff);
         ShengThermalBoostSnapshot tsnap = {};
         const bool tsnapHave = (&sheng_thermal_boost_snapshot) && sheng_thermal_boost_snapshot(&tsnap);
         uint64_t thermNowNs = gSnapshot.sampleNs;
@@ -1126,6 +1222,14 @@ void governorThread(void *, wait_result_t) {
         if (d2ClippedNow) d1ClipHoldNs = 200000000ull;
         else d1ClipHoldNs = d1ClipHoldNs > ns ? d1ClipHoldNs - ns : 0;
         const bool d2Clipped = d2ClippedNow || d1ClipHoldNs > 0;
+        // Relax only the charging ceiling. The final vote still passes every domain cap.
+        const bool allowChargeHeadroom = tsnapFresh && effPressure < 3u && !gThermalLegacy &&
+            !panelOff && powerMode != SHENG_PM_LOW_POWER && !policy.sched_low_power &&
+            !gMemThermalActive && !pLmhActive && !d2Clipped && !d2SevereClip && !d2Stage2Clip;
+        const bool chargeInput = chargeBurst(chargeBurstStartMs, gSnapshot.sampleNs / 1000000ull,
+            interactive && (launching || scrolling || boost));
+        gSnapshot.chargePct = chargeInteractiveCap(gSnapshot.chargePct, (uint32_t)(chargeSample >> 56),
+                                                  chargeInput, allowChargeHeadroom, tsnap);
         const bool hasRenderTelemetry = (&sheng_sched_has_active_gpu_render != nullptr);
         const bool hasGpuRender = hasRenderTelemetry && sheng_sched_has_active_gpu_render();
         const uint32_t gpuBusyPm = (&sheng_gpu_busy_pm != nullptr)
@@ -1221,7 +1325,13 @@ void governorThread(void *, wait_result_t) {
             }
             if (d > 0) {
                 quietNs[d] = busy[d] < 100 ? quietNs[d] + ns : 0;
-                if (boost && policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL) {
+                if (launching) {
+                    want = effMax;
+                } else if (scrolling) {
+                    // Floor only. Busy render threads can still request the full domain.
+                    const unsigned floorPct = d == 1 ? 70u : 75u;
+                    while (want < effMax && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[effMax] * floorPct) ++want;
+                } else if (boost && policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL) {
                     want = effMax;
                 } else if (boost && policy.hid_boost_mode == SHENG_CPUFREQ_HID_GENTLE) {
                     while (want < effMax && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[effMax] * SHENG_CPUFREQ_LPM_HID_PCT) ++want;
@@ -1330,6 +1440,13 @@ void governorThread(void *, wait_result_t) {
                     while (want > 0 && l.khz[want] > antiCap) --want;
                     if (want < prevWant || (want < cur[d] && curKHz > antiCap)) thermalUrgent = true;
                 }
+            }
+            // Apply last so touch, framing and turbo cannot raise a lower thermal vote.
+            if (d > 0u && gSnapshot.chargePct) {
+                const uint32_t ceiling = l.khz[nonTurboMax] * gSnapshot.chargePct / 100u;
+                if (want > nonTurboMax) want = nonTurboMax;
+                while (want > 0 && l.khz[want] > ceiling) --want;
+                if (levelKHz(l, cur[d]) > ceiling) thermalUrgent = true;
             }
             if (want > cur[d]) {
                 cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
@@ -1521,7 +1638,7 @@ extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
     const uint32_t goldShed = (recMask == SHENG_CPU_MASK_SHED_A710_2) ? 2u :
         ((recMask == SHENG_CPU_MASK_SHED_A710_1) ? 1u : 0u);
     static const char kFmtVer[] CF_RO_CONST =
-        "version=1 available=%u sequence=%llu sample_ns=%llu age_ns=%llu interval_ns=%llu mode=%u busy_valid=%u touch_boost=%u frame_floor=%u boost_enabled=%u power_mode=%u panel_off=%u thermal_level=%u gold_shed=%u rec_mask=0x%x panel_park=%u bright_save=%u\n";
+        "version=1 available=%u sequence=%llu sample_ns=%llu age_ns=%llu interval_ns=%llu mode=%u busy_valid=%u touch_boost=%u frame_floor=%u boost_enabled=%u power_mode=%u panel_off=%u thermal_level=%u gold_shed=%u rec_mask=0x%x panel_park=%u bright_save=%u charge_cap_pct=%u scene=%u launches=%u renderer=%u eligible=%u prime=%u ui_main=%u video_seen=%llu\n";
     static const char kFmtDom[] CF_RO_CONST =
         "d%u cpus=%s cores=%s mapped=%u enabled=%u ready=%u state_khz=%u vote_khz=%u vote_valid=%u busy_pm=%u lut_min_khz=%u lut_max_khz=%u min_khz=%u max_khz=%u boost_khz=%u boost_active=%u\n";
     static const char kFmtL3[] CF_RO_CONST =
@@ -1535,7 +1652,12 @@ extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
     size_t n = (size_t)snprintf(out, capacity, kFmtVer,
         s.sequence != 0, (unsigned long long)s.sequence, (unsigned long long)s.sampleNs,
         (unsigned long long)ageNs, (unsigned long long)s.intervalNs, s.mode, s.busyValid, s.flags & 1, (s.flags >> 1) & 1, gBoostEnabled ? 1u : 0u,
-        s.powerMode, s.panelOff, s.thermalLevel, goldShed, recMask, __atomic_load_n(&gPanelOffParkMode, __ATOMIC_ACQUIRE), __atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE));
+        s.powerMode, s.panelOff, s.thermalLevel, goldShed, recMask, __atomic_load_n(&gPanelOffParkMode, __ATOMIC_ACQUIRE), __atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE), s.chargePct, s.scene, s.launches,
+        sheng_ui_dispatch ? __atomic_load_n(&sheng_ui_dispatch[0], __ATOMIC_RELAXED) : 0u,
+        sheng_ui_dispatch ? __atomic_load_n(&sheng_ui_dispatch[1], __ATOMIC_RELAXED) : 0u,
+        sheng_ui_dispatch ? __atomic_load_n(&sheng_ui_dispatch[2], __ATOMIC_RELAXED) : 0u,
+        sheng_ui_dispatch ? __atomic_load_n(&sheng_ui_dispatch[3], __ATOMIC_RELAXED) : 0u,
+        (unsigned long long)(&sheng_video_seen ? __atomic_load_n(&sheng_video_seen, __ATOMIC_RELAXED) : 0ull));
     const char *const cpus[] = {kCpus0, kCpus1, kCpus2}, *const cores[] = {kCore0, kCore1, kCore2};
     for (unsigned d = 0; d < 3 && n < capacity; ++d) {
         const DomainSnapshot &v = s.domain[d];
@@ -1615,7 +1737,7 @@ extern "C" int sheng_cpufreq_bright_save_control(int set, int value) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 1000, frameMs = 300, framePct = 60, primeFramePct = 100, hidBoost = 1;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 200, frameMs = 120, framePct = 60, primeFramePct = 75, hidBoost = 1;
     unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));

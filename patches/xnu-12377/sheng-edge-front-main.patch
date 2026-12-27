@@ -1,0 +1,194 @@
+Sheng foreground main and focal Renderer placement. No bindings or QoS writes.
+
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -106,6 +106,8 @@
+ #include <kern/sfi.h>
+ #include <kern/syscall_subr.h>
+ #include <kern/task.h>
++#include <mach/task_policy.h>
++#include <kern/coalition.h>
+ #include <kern/thread.h>
+ #include <kern/thread_group.h>
+ #include <kern/ledger.h>
+@@ -341,7 +343,79 @@
+ 	return false;
+ }
+ 
+-/* Returns 0 (other/idle), 1 (foreground), 2 (UI-critical TG), or 3 (active GPU render thread). */
++TUNABLE(int, sheng_edge_front_main, "edge-front-main", 1);
++extern volatile uint64_t sheng_sched_ui_until;
++volatile uint64_t sheng_sched_ui_until = 0;
++
++/* No thread pointers or task locks. A collision evicts a hint, never matches another TID. */
++static uint64_t sheng_ui_mains[1024];
++static uint64_t sheng_renderer_mains[2048], sheng_video_mains[2048];
++extern volatile uint64_t sheng_video_seen, sheng_frame_until;
++volatile uint64_t sheng_video_seen, sheng_frame_until;
++extern volatile uint32_t sheng_ui_dispatch[4];
++volatile uint32_t sheng_ui_dispatch[4];
++
++void sheng_note_exec_main(thread_t thread, bool renderer, bool video);
++void
++sheng_note_exec_main(thread_t thread, bool renderer, bool video)
++{
++	const uint64_t tid = thread_tid(thread);
++	if (renderer) {
++		os_atomic_store(&sheng_renderer_mains[tid % 2048], tid, relaxed);
++	}
++	if (video) {
++		os_atomic_store(&sheng_video_mains[tid % 2048], tid, relaxed);
++	}
++}
++
++void sheng_note_ui_main(thread_t thread);
++
++void
++sheng_note_ui_main(thread_t thread)
++{
++	const uint64_t tid = thread_tid(thread);
++	os_atomic_store(&sheng_ui_mains[tid % 1024], tid, relaxed);
++}
++
++static inline bool
++sheng_focal(task_t task)
++{
++	return proc_get_effective_task_policy(task, TASK_POLICY_ROLE) == TASK_FOREGROUND_APPLICATION ||
++	       task_coalition_focal_count(task) != 0;
++}
++
++static inline uint32_t
++sheng_front_main_role(thread_t thread)
++{
++	if (!sheng_edge_front_main || thread->sched_pri < BASEPRI_DEFAULT + 6 ||
++	    thread->sched_pri >= BASEPRI_RTQUEUES || thread->bound_processor != PROCESSOR_NULL) {
++		return 0u;
++	}
++	const uint64_t tid = thread_tid(thread);
++	const bool renderer = os_atomic_load(&sheng_renderer_mains[tid % 2048], relaxed) == tid;
++	if (!tid || (!renderer && (thread->sched_pri < BASEPRI_FOREGROUND - 1 ||
++	    os_atomic_load(&sheng_ui_mains[tid % 1024], relaxed) != tid))) {
++		return 0u;
++	}
++	const uint64_t now = mach_absolute_time();
++	const bool input = now < __atomic_load_n(&sheng_sched_ui_until, __ATOMIC_ACQUIRE);
++	if (!input && (!renderer || now >= __atomic_load_n(&sheng_frame_until, __ATOMIC_ACQUIRE))) {
++		return 0u;
++	}
++	task_t task = get_threadtask(thread);
++	if (proc_get_effective_task_policy(task, TASK_POLICY_SUP_ACTIVE) ||
++	    proc_get_effective_thread_policy(thread, TASK_POLICY_DARWIN_BG)) {
++		return 0u;
++	}
++	if (renderer) {
++		/* With no HID, only prefer idle Prime during a busy frame. No busy takeover. */
++		return sheng_focal(task) ? (input ? 2u : 1u) : 0u;
++	}
++	return proc_get_effective_task_policy(task, TASK_POLICY_ROLE) == TASK_FOREGROUND_APPLICATION &&
++	       proc_get_effective_thread_policy(thread, TASK_POLICY_QOS) == THREAD_QOS_USER_INTERACTIVE ? 2u : 0u;
++}
++
++/* 0 other, 1 foreground, 2 UI critical group or interactive main, 3 GPU renderer. */
+ static inline uint32_t
+ sheng_sched_thread_prime_role(thread_t thread)
+ {
+@@ -359,6 +433,10 @@
+ 		return 2u;
+ 	}
+ #endif
++	const uint32_t foreground = sheng_front_main_role(thread);
++	if (foreground) {
++		return foreground;
++	}
+ 	if (thread->sched_pri >= BASEPRI_FOREGROUND) {
+ 		return 1u;
+ 	}
+@@ -384,7 +462,26 @@
+ sheng_sched_update_prime_cpu_role(processor_t processor, thread_t thread)
+ {
+ 	if (processor != PROCESSOR_NULL && processor->cpu_id >= 0 && processor->cpu_id < 64) {
+-		os_atomic_store(&sheng_cpu_running_role[processor->cpu_id], sheng_sched_thread_prime_role(thread), release);
++		const uint32_t role = sheng_sched_thread_prime_role(thread);
++		os_atomic_store(&sheng_cpu_running_role[processor->cpu_id], role, release);
++		if (thread != THREAD_NULL && !(thread->state & TH_IDLE)) {
++			const uint64_t tid = thread_tid(thread);
++			if (tid && os_atomic_load(&sheng_video_mains[tid % 2048], relaxed) == tid &&
++			    sheng_focal(get_threadtask(thread))) {
++				__atomic_store_n(&sheng_video_seen, mach_absolute_time(), __ATOMIC_RELAXED);
++			}
++			if (tid && os_atomic_load(&sheng_renderer_mains[tid % 2048], relaxed) == tid) {
++				__atomic_fetch_add(&sheng_ui_dispatch[0], 1u, __ATOMIC_RELAXED);
++				if (role) {
++					__atomic_fetch_add(&sheng_ui_dispatch[1], 1u, __ATOMIC_RELAXED);
++					if (processor->cpu_id == sheng_edge_prime_cpu) {
++						__atomic_fetch_add(&sheng_ui_dispatch[2], 1u, __ATOMIC_RELAXED);
++					}
++				}
++			} else if (role == 2u && tid && os_atomic_load(&sheng_ui_mains[tid % 1024], relaxed) == tid) {
++				__atomic_fetch_add(&sheng_ui_dispatch[3], 1u, __ATOMIC_RELAXED);
++			}
++		}
+ 	}
+ }
+ 
+diff --git a/osfmk/kern/thread_policy.c b/osfmk/kern/thread_policy.c
+--- a/osfmk/kern/thread_policy.c
++++ b/osfmk/kern/thread_policy.c
+@@ -2949,6 +2949,8 @@
+ 	}
+ }
+ 
++extern void sheng_note_ui_main(thread_t thread);
++
+ /*
+  * Set up the primordial thread's QoS
+  */
+@@ -2967,6 +2969,9 @@
+ 	    thread->requested_policy.thrp_qos, 0);
+ 
+ 	thread_qos_t primordial_qos = task_compute_main_thread_qos(task);
++	if (primordial_qos == THREAD_QOS_USER_INTERACTIVE) {
++		sheng_note_ui_main(thread);
++	}
+ 
+ 	proc_set_thread_policy_locked(thread, TASK_POLICY_ATTRIBUTE, TASK_POLICY_QOS_AND_RELPRIO,
+ 	    primordial_qos, 0, &pend_token);
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -395,6 +395,7 @@
+ static int load_return_to_errno(load_return_t lrtn);
+ static int execargs_alloc(struct image_params *imgp);
+ static int execargs_free(struct image_params *imgp);
++extern void sheng_note_exec_main(thread_t thread, bool renderer, bool video);
+ static int exec_check_permissions(struct image_params *imgp);
+ static int exec_extract_strings(struct image_params *imgp);
+ static int exec_add_apple_strings(struct image_params *imgp, const load_result_t *load_result, task_t task);
+@@ -2551,6 +2552,26 @@
+ 			exec_failure_reason->osr_flags |= OS_REASON_FLAG_GENERATE_CRASH_REPORT;
+ 		}
+ 		goto badtoolate;
++	}
++
++	/* Classify once while exec strings are live. No process lookup on the scheduler path. */
++	{
++		const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++		const char *base = strrchr(path, '/');
++		const char suffix[] = " Helper (Renderer)";
++		base = base ? base + 1 : path;
++		size_t len = strlen(base);
++		bool renderer = len > sizeof(suffix) - 1 &&
++		    strcmp(base + len - (sizeof(suffix) - 1), suffix) == 0;
++		/* LaunchServices may resolve the Applications firmlink before spawn. */
++		if (strncmp(path, "/System/Volumes/Data/", sizeof("/System/Volumes/Data/") - 1) == 0) {
++			path += sizeof("/System/Volumes/Data") - 1;
++		}
++		bool video = strcmp(path, "/Applications/抖音.app/Contents/MacOS/抖音") == 0 ||
++		    strcmp(path, "/Applications/抖音.app/Contents/Frameworks/抖音 Helper (Renderer).app/Contents/MacOS/抖音 Helper (Renderer)") == 0;
++		if (renderer || video) {
++			sheng_note_exec_main(thread, renderer, video);
++		}
+ 	}
+ 
+ 	/*
