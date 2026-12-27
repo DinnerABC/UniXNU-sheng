@@ -228,6 +228,7 @@ int main(void) {
         assert(info.version == 1 && info.size == 32 && sizeof(ShengFpCtlStatus) == 112);
         assert(info.state == UNIXNU_FP_STATE_FW_MISSING);
         assert(info.capabilities & UNIXNU_FP_CAP_MANAGED_INIT);
+        assert(info.capabilities & UNIXNU_FP_CAP_EDIT_CATALOG);
         provider.qsee_stage = -5;
         sheng_fp_fill_info(&provider, 0, &info);
         assert(info.state == UNIXNU_FP_STATE_FW_REJECTED);

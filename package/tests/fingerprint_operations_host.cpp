@@ -135,6 +135,7 @@ int main()
         return next();
     };
     assert(!open() && !next() && !capture() && ev.kind == UnixnuFpEnrolled && ev.fid == 8);
+    assert(ev.count == 1 && ev.ids[0] == 8 && !ev.ids[1]);
     assert(!dispatchSession(&a, UNIXNU_FP_EXPORT, &chunk) && chunk.length == 4064);
     assert(!dispatchSession(&a, UNIXNU_FP_EXPORT, &chunk) && chunk.length == 6 && !balance);
     cancel();
@@ -260,8 +261,16 @@ int main()
     req.fid = 7;
     ignoreDelete = true;
     assert(load() == EPROTO && !session.owner);
+    assert(!ev.count && !ev.ids[0]);
     ignoreDelete = false;
+    templates = 2;
+    req.fid = 9;
+    assert(!load() && ev.kind == UnixnuFpDeleted && ev.fid == 9);
+    assert(ev.count == 1 && ev.ids[0] == 7 && !ev.ids[1]);
+    cancel();
+    req.fid = 7;
     assert(!load() && ev.kind == UnixnuFpDeleted && ev.blob_size == 4070);
+    assert(!ev.count && !ev.ids[0]);
     cancel();
     assert(claimLegacy(&b) && open() == EBUSY);
 }

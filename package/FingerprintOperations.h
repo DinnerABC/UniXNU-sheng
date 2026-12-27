@@ -208,7 +208,12 @@ static int publishEdit(UnixnuFpEvent &ev)
         for (uint32_t i = 0; i < count; ++i) found |= ids[i] == ev.fid;
         if (!found) return EPROTO;
     }
-    return publishChange(ev);
+    rc = publishChange(ev);
+    if (rc) return rc;
+    // The IDs and wrapped data belong to this same exclusive session.
+    ev.count = count;
+    memcpy(ev.ids, ids, count * sizeof(ids[0]));
+    return 0;
 }
 
 // This provider can reject BEGIN_ENROLL after a nonmatching identification

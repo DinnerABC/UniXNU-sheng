@@ -81,6 +81,9 @@ typedef char UnixnuFpV1SizeCheck[sizeof(UnixnuFpStatusV1) == 112 ? 1 : -1];
  * Existing clients need no changes. Poll GET_INFO for readiness. */
 #define UNIXNU_FP_CAP_RENEW (1u << 8)
 #define UNIXNU_FP_RENEW 16
+/* Enrolled and Deleted carry the validated post-edit count and IDs in
+ * the existing event. Consume only after durable export. No match rights. */
+#define UNIXNU_FP_CAP_EDIT_CATALOG (1u << 9)
 #define UNIXNU_FP_OPEN   9
 #define UNIXNU_FP_CANCEL 10
 #define UNIXNU_FP_IMPORT 11

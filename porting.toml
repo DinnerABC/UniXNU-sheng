@@ -732,7 +732,7 @@ result = "The board archive tracks the fingerprint session implementation, inclu
 [[area.evidence]]
 kind = "source"
 reference = "package/FingerprintABI.h"
-result = "GET_INFO reports managed initialization, key synchronization, sleep and bounded touch waits. Delayed optional key firmware does not repeat BIO_INIT. The existing 112-byte status and raw commands retain their original identifiers."
+result = "GET_INFO reports managed initialization, key synchronization, sleep and bounded touch waits. When EDIT_CATALOG is advertised, successful enrollment and deletion return the verified identity list for the same encrypted export. Delayed optional key firmware does not repeat BIO_INIT. The existing 112-byte status and raw commands retain their original identifiers."
 
 [[area.evidence]]
 kind = "source"
