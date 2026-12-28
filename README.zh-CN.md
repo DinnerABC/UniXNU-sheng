@@ -6,6 +6,8 @@
 
 个人分支沿用 v0 分离载荷和独立 unixnu 分区。保留原厂音频、BLC2、chg5 充电限制、前台调度、内核笔（`touch-pen=4`）和上游 NativeTouchID 服务。手写笔 App 独立维护。指纹解锁和笔低延迟仍待实机验证。
 
+个人版 Metal 4 使用 [DinnerABC/NativeMetal](https://github.com/DinnerABC/NativeMetal/tree/personal/sheng-macos)。同步上游后，在 `configs/companion-pins.toml` 同步更新 Core 和 NativeMetal 提交，再运行 `python3 scripts/check-companion-pins.py`。
+
 主力目标：**macOS 27.3 (`26C5035r`)** (16K CPU / 4K GPU 混合页，`NativeMetal`)。
 iPadOS (`27` / `26` / `17`) 近期未维护，仍需测试。
 

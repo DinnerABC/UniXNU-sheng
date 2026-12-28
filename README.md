@@ -9,6 +9,8 @@ Part of [UniXNU](https://github.com/UniXNU/UniXNU). Xiaomi Pad 6S Pro 12.4 (`she
 Track the official default branch on main. Use this branch together with
 [DinnerABC/UniXNU](https://github.com/DinnerABC/UniXNU/tree/personal/sheng-macos)
 and the pinned [ShengUfs](https://github.com/DinnerABC/ShengUfs/tree/personal/sheng-macos).
+The personal build pins [DinnerABC/NativeMetal](https://github.com/DinnerABC/NativeMetal/tree/personal/sheng-macos) for Metal 4. After upstream merges, update both commits in `configs/companion-pins.toml` together and run `python3 scripts/check-companion-pins.py`.
+
 Keep the installed root partition, capacity, owner policies, identity and Data seed in local configuration.
 Never initialize Data when updating an existing installation.
 

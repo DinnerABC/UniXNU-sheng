@@ -114,15 +114,15 @@ jobs:
               echo "$override"
               return
             fi
-            if [ "$REF_TYPE" = "branch" ] && [ -n "$REF_NAME" ] && [ "$REF_NAME" != "main" ] && \
+            if [ "$REF_TYPE" = "branch" ] && [ -n "$REF_NAME" ] && [ "$REF_NAME" != "main" ] && [ "$REF_NAME" != "personal/sheng-macos" ] && \
                git ls-remote --exit-code --heads "https://github.com/$repo.git" "$REF_NAME" >/dev/null 2>&1; then
               echo "$REF_NAME"
             else
               echo "$pinned"
             fi
           }
-          CORE_REF=$(resolve_ref "UniXNU/UniXNU" "$INPUT_CORE_REF" "$PIN_UNIXNU")
-          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "$INPUT_NATIVEMETAL_REF" "$PIN_NATIVEMETAL")
+          CORE_REF=$(resolve_ref "DinnerABC/UniXNU" "$INPUT_CORE_REF" "$PIN_UNIXNU")
+          NATIVEMETAL_REF=$(resolve_ref "DinnerABC/NativeMetal" "$INPUT_NATIVEMETAL_REF" "$PIN_NATIVEMETAL")
           UEFI_REF="$PIN_UEFI"
           echo "Resolved companion refs (ref=${REF_TYPE}:${REF_NAME}):"
           echo "  UniXNU:      $CORE_REF"
@@ -142,14 +142,14 @@ jobs:
       - name: Check out core sources
         uses: actions/checkout@v4
         with:
-          repository: UniXNU/UniXNU
+          repository: DinnerABC/UniXNU
           ref: ${{ steps.refs.outputs.core_ref }}
           path: UniXNU
           submodules: recursive
       - name: Check out NativeMetal sources
         uses: actions/checkout@v4
         with:
-          repository: UniXNU/NativeMetal
+          repository: DinnerABC/NativeMetal
           ref: ${{ steps.refs.outputs.nativemetal_ref }}
           path: NativeMetal
       - name: Check out firmware sources
@@ -162,6 +162,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
+      - name: Verify personal sheng Metal 4 sources
+        run: python3 UniXNU/scripts/check-sheng-metal4.py NativeMetal
 
       - name: Select Xcode
         run: |

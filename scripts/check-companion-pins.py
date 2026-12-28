@@ -36,8 +36,8 @@ def main() -> int:
     data = tomllib.loads(text)
     comp = data.get('companion', {})
     expected = {
-        'unixnu': 'UniXNU/UniXNU',
-        'nativemetal': 'UniXNU/NativeMetal',
+        'unixnu': 'DinnerABC/UniXNU',
+        'nativemetal': 'DinnerABC/NativeMetal',
         'uefi': 'UniXNU/uefi-sheng',
     }
     fallback = parse_fallback(text)
@@ -65,20 +65,24 @@ def main() -> int:
         assert 'device/configs/companion-pins.toml' in wf, f'{wf_rel}: missing companion-pins.toml read'
         assert 'echo "main"' not in wf, f'{wf_rel}: must not fall back to floating main'
         assert 'ref: ${{ steps.refs.outputs.uefi_ref }}' in wf, f'{wf_rel}: uefi-sheng must use steps.refs.outputs.uefi_ref'
+        for repo in ('DinnerABC/UniXNU', 'DinnerABC/NativeMetal'):
+            assert f'repository: {repo}\n' in wf, f'{wf_rel}: wrong checkout for {repo}'
+        assert 'check-sheng-metal4.py NativeMetal' in wf, f'{wf_rel}: missing Metal 4 check'
+        assert '[ "$REF_NAME" != "personal/sheng-macos" ]' in wf
         idx_dev = wf.index('path: device')
         idx_refs = wf.index('id: refs')
         assert idx_dev < idx_refs, f'{wf_rel}: device checkout must precede refs step'
         assert 'REF_TYPE: ${{ github.ref_type }}' in wf, f'{wf_rel}: missing github.ref_type guard'
 
-    # Exercise exact bash resolution logic across all 5 scenarios (tag, main, paired branch,
+    # Exercise exact bash resolution logic across all 6 scenarios (tag, main, personal, paired branch,
     # unmatched branch, and explicit override) using a mocked git ls-remote.
     script = f"""
 set -euo pipefail
 PIN_UNIXNU={pins['unixnu']}
 PIN_NATIVEMETAL={pins['nativemetal']}
 git() {{
-  # Mock: only feat/paired exists on UniXNU/UniXNU; nothing exists on NativeMetal.
-  if [ "$1" = "ls-remote" ] && [ "$4" = "https://github.com/UniXNU/UniXNU.git" ] && [ "$5" = "feat/paired" ]; then
+  # Mock: feat/paired and personal/sheng-macos exist on DinnerABC/UniXNU; nothing exists on NativeMetal.
+  if [ "$1" = "ls-remote" ] && [ "$4" = "https://github.com/DinnerABC/UniXNU.git" ] && [[ "$5" = "feat/paired" || "$5" = "personal/sheng-macos" ]]; then
     return 0
   fi
   return 2
@@ -91,7 +95,7 @@ resolve_ref() {{
     echo "$override"
     return
   fi
-  if [ "$REF_TYPE" = "branch" ] && [ -n "$REF_NAME" ] && [ "$REF_NAME" != "main" ] && \
+  if [ "$REF_TYPE" = "branch" ] && [ -n "$REF_NAME" ] && [ "$REF_NAME" != "main" ] && [ "$REF_NAME" != "personal/sheng-macos" ] && \
      git ls-remote --exit-code --heads "https://github.com/$repo.git" "$REF_NAME" >/dev/null 2>&1; then
     echo "$REF_NAME"
   else
@@ -101,28 +105,32 @@ resolve_ref() {{
 
 # 1. Release tag (even if a branch with the same name existed) -> always pinned SHA
 REF_TYPE=tag REF_NAME=feat/paired
-[ "$(resolve_ref UniXNU/UniXNU "" "$PIN_UNIXNU")" = "$PIN_UNIXNU" ]
-[ "$(resolve_ref UniXNU/NativeMetal "" "$PIN_NATIVEMETAL")" = "$PIN_NATIVEMETAL" ]
+[ "$(resolve_ref DinnerABC/UniXNU "" "$PIN_UNIXNU")" = "$PIN_UNIXNU" ]
+[ "$(resolve_ref DinnerABC/NativeMetal "" "$PIN_NATIVEMETAL")" = "$PIN_NATIVEMETAL" ]
 
 # 2. main branch -> always pinned SHA
 REF_TYPE=branch REF_NAME=main
-[ "$(resolve_ref UniXNU/UniXNU "" "$PIN_UNIXNU")" = "$PIN_UNIXNU" ]
-[ "$(resolve_ref UniXNU/NativeMetal "" "$PIN_NATIVEMETAL")" = "$PIN_NATIVEMETAL" ]
+[ "$(resolve_ref DinnerABC/UniXNU "" "$PIN_UNIXNU")" = "$PIN_UNIXNU" ]
+[ "$(resolve_ref DinnerABC/NativeMetal "" "$PIN_NATIVEMETAL")" = "$PIN_NATIVEMETAL" ]
 
 # 3. Paired feature branch -> matches UniXNU branch, falls back to pinned NativeMetal
+REF_TYPE=branch REF_NAME=personal/sheng-macos
+[ "$(resolve_ref DinnerABC/UniXNU "" "$PIN_UNIXNU")" = "$PIN_UNIXNU" ]
+[ "$(resolve_ref DinnerABC/NativeMetal "" "$PIN_NATIVEMETAL")" = "$PIN_NATIVEMETAL" ]
+
 REF_TYPE=branch REF_NAME=feat/paired
-[ "$(resolve_ref UniXNU/UniXNU "" "$PIN_UNIXNU")" = "feat/paired" ]
-[ "$(resolve_ref UniXNU/NativeMetal "" "$PIN_NATIVEMETAL")" = "$PIN_NATIVEMETAL" ]
+[ "$(resolve_ref DinnerABC/UniXNU "" "$PIN_UNIXNU")" = "feat/paired" ]
+[ "$(resolve_ref DinnerABC/NativeMetal "" "$PIN_NATIVEMETAL")" = "$PIN_NATIVEMETAL" ]
 
 # 4. Unmatched fork/feature branch -> pinned SHAs
 REF_TYPE=branch REF_NAME=my-fork-branch
-[ "$(resolve_ref UniXNU/UniXNU "" "$PIN_UNIXNU")" = "$PIN_UNIXNU" ]
-[ "$(resolve_ref UniXNU/NativeMetal "" "$PIN_NATIVEMETAL")" = "$PIN_NATIVEMETAL" ]
+[ "$(resolve_ref DinnerABC/UniXNU "" "$PIN_UNIXNU")" = "$PIN_UNIXNU" ]
+[ "$(resolve_ref DinnerABC/NativeMetal "" "$PIN_NATIVEMETAL")" = "$PIN_NATIVEMETAL" ]
 
 # 5. Explicit override -> wins on tag or branch
 REF_TYPE=tag REF_NAME=v1.0.1
-[ "$(resolve_ref UniXNU/UniXNU "main" "$PIN_UNIXNU")" = "main" ]
-[ "$(resolve_ref UniXNU/NativeMetal "deadbeef" "$PIN_NATIVEMETAL")" = "deadbeef" ]
+[ "$(resolve_ref DinnerABC/UniXNU "main" "$PIN_UNIXNU")" = "main" ]
+[ "$(resolve_ref DinnerABC/NativeMetal "deadbeef" "$PIN_NATIVEMETAL")" = "deadbeef" ]
 """
     subprocess.run(['bash', '-c', script], check=True)
     print(f'PASS: companion-pins.toml + workflow pin invariants ({pins["unixnu"][:7]}, {pins["nativemetal"][:7]}, {pins["uefi"][:7]})')
