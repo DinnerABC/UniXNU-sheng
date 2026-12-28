@@ -72,9 +72,10 @@ enum {
 #define SHENG_FP_CTL_RESET          2
 #define SHENG_FP_CTL_LOAD_KM        3
 #define SHENG_FP_CTL_SELECT_TA      4
-#define SHENG_FP_CTL_SYNC_AUTH_KEY  5
-#define SHENG_FP_CTL_WAIT_IRQ       6
-#define SHENG_FP_CTL_DEEP_SLEEP     7
+#define SHENG_FP_CTL_BIO_UNLOCKED   5
+#define SHENG_FP_CTL_SYNC_AUTH_KEY  7
+#define SHENG_FP_CTL_WAIT_IRQ       8
+#define SHENG_FP_CTL_DEEP_SLEEP     9
 #define SHENG_FP_WAIT_IRQ_MAX_MS    30000u
 #define SHENG_FP_TA_SEL_FPC         0u
 #define SHENG_FP_TA_SEL_KM          1u
@@ -83,6 +84,29 @@ enum {
 #define SHENG_FP_KM_MAX_CMD_BYTES   (64u * 1024u)
 #define SHENG_FP_CTL_REQ_HDR_BYTES  4u
 #define SHENG_FP_CTL_RSP_HDR_BYTES  8u
+#define SHENG_FP_CTL_ACM_MATCH      6
+
+#define SHENG_FP_ACM_MAX_CTX        256u
+#define SHENG_FP_ACM_CRED_TYPE_BIOMETRY_MATCHED 3u
+#define SHENG_FP_ACM_BIO_FLAG_TOUCHID 0x04u
+#define SHENG_FP_ACM_SCOPE_CONTEXT  1u
+#define SHENG_FP_ACM_PROP_BIO_FLAGS 0x0065u
+#define SHENG_FP_ACM_PROP_KEYBAG_UUID 0x0064u
+#define SHENG_FP_ACM_PROP_BIO_IDENTITY_UUID 0x012Cu
+#define SHENG_FP_ACM_PROP_BIO_DB_HASH 0x012Du
+#define SHENG_FP_ACM_PROP_BIO_CATACOMB_UUID 0x012Eu
+#define SHENG_FP_ACM_PROP_BIO_USER_ID 0x0131u
+
+typedef struct {
+    uint32_t user_id;
+    uint32_t acm_scope;
+    uint32_t acm_context_len;
+    uint8_t acm_context[SHENG_FP_ACM_MAX_CTX];
+    uint8_t identity_uuid[16];
+    uint8_t catacomb_uuid[16];
+    uint8_t db_hash[32];
+    uint8_t keybag_uuid[16];
+} ShengFpAcmMatch;
 
 #define SHENG_FP_TA_TARGET_HW_AUTH  3u /* 0x03: fpc_ta_hw_auth_module */
 #define SHENG_FP_TA_TARGET_DB       4u
