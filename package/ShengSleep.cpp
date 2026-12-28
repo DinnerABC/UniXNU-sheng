@@ -54,8 +54,6 @@ extern "C" void sheng_backlight_reconcile_wake(uint32_t wake_gen) __attribute__(
 extern "C" void sheng_keyboard_blank_changed(void) __attribute__((weak_import));                 // KeyboardProbe.cpp
 extern "C" void sheng_dp_sleep_quiesce(void) __attribute__((weak_import));                // ShengDp.cpp
 extern "C" void sheng_dp_sleep_wake(void) __attribute__((weak_import));                   // ShengDp.cpp
-extern "C" void sheng_fp_sleep_quiesce(void) __attribute__((weak_import));                // FingerprintProbe.cpp
-extern "C" void sheng_fp_sleep_resume(void) __attribute__((weak_import));                 // FingerprintProbe.cpp
 // Forward-declare hidden weak defaults defined at bottom of this file (after sleepWake()) so
 // source-order checks comparing sheng_dp_sleep_quiesce() against sheng_display_standby_sleep_quiesce()
 // observe the sleep sequence order. Strong definitions override automatically at link time.
@@ -237,7 +235,6 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_wifi_awdl_sleep_quiesce) sheng_wifi_awdl_sleep_quiesce();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(1);
         if (sheng_dp_sleep_quiesce) sheng_dp_sleep_quiesce();
-        if (sheng_fp_sleep_quiesce) sheng_fp_sleep_quiesce();
         sheng_display_standby_sleep_quiesce_gen(sleepGen);
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
         sheng_sleep_stats[6] = sheng_sleep_stats[6] + 1;
@@ -250,7 +247,6 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const uint32_t active = sheng_sleep_state_active(sleepState);
         const uint32_t intent = sheng_sleep_state_intent(sleepState);
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
-        if (sheng_fp_sleep_resume) sheng_fp_sleep_resume();
         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
         const uint32_t wakeGen = sheng_display_standby_wake_gen();
@@ -276,7 +272,6 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const uint32_t active = sheng_sleep_state_active(sleepState);
         const uint32_t intent = sheng_sleep_state_intent(sleepState);
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
-        if (sheng_fp_sleep_resume) sheng_fp_sleep_resume();
         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
         const uint32_t wakeGen = sheng_display_standby_wake_gen();

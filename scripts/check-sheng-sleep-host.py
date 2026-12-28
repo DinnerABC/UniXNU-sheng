@@ -158,8 +158,6 @@ void sheng_wifi_awdl_sleep_quiesce(void) {}
 void sheng_wifi_sleep_radio(int) {}
 void sheng_dp_sleep_quiesce(void) { gOrder.push_back("dp_quiesce"); }
 void sheng_dp_sleep_wake(void) { gOrder.push_back("dp_wake"); }
-void sheng_fp_sleep_quiesce(void) {}
-void sheng_fp_sleep_resume(void) {}
 void sheng_display_standby_sleep_quiesce(void) { gOrder.push_back("standby_quiesce"); }
 extern uint32_t gStrongFakeWakeGen;
 void sheng_display_standby_wake_async(void) { ++gStrongFakeWakeGen; gOrder.push_back("standby_wake"); }

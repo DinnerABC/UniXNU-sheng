@@ -17,9 +17,9 @@ Never initialize Data when updating an existing installation.
 - Supply the original device inputs through `SHENG_STOCK_AUDIO_MANIFEST` locally. No private calibration files are provided here.
 - Maintain the speaker curve, stock DAP calibration, microphone path and timing together. The macOS driver defaults to 10 ms periods, four in-flight buffers, 300 ms playback safety and 40 ms capture safety. Reserve `audio-period-ms`, `audio-inflight`, `audio-lead-ms` and `audio-in-lead-ms` for explicit overrides.
 - Set `SHENG_BLC2=1` for the personal KTZ8866 curve. The slider stays lit at zero while lid and display power events can still blank the panel. Upstream brightness stays available without the flag.
-- Focus Pen (`touch-pen=4`) and FPC1020 Fingerprint (`fingerprint=1`) keep only pure-kernel drivers (and optional TA firmware data staging) in the image build. Optional userspace apps/PAM/tools are maintained in standalone repositories outside this build.
+- Focus Pen (`touch-pen=4`) uses a separate app. NativeTouchID (`fingerprint=1`) uses the upstream sheng-biometricd overlay.
 
-The installed profile keeps the chg5 charging limits and foreground scheduling. The kernel fingerprint service uses the original Apple `biometrickitd`. Fingerprint unlock and stylus latency still need device verification.
+The installed profile keeps the chg5 charging limits and foreground scheduling. Fingerprint unlock and stylus latency still need device verification.
 
 Target: **macOS 27.3 (`26C5035r`)** (16K CPU / 4K GPU hybrid, `NativeMetal`).
 iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
@@ -44,7 +44,7 @@ iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
 | Battery & Charge | ✅ Working | Dual-gauge, PD/MiPPS, official thermal & bypass, pogo coordination |
 | Sleep & Wake | ✅ Working | Display standby, lid/power-button sleep & wake, core PSCI wait |
 | Ambient Light | ✅ Working | QMI/SNS ALS auto-brightness |
-| Fingerprint | ✅ Kernel driver | FPC1020 QSEE/RPMB/BIO_INIT/KeyMint auth-key/IRQ-wait/sleep kernel driver (`org.unixnu.fingerprint`); optional userspace app/PAM built separately |
+| Fingerprint | Pending device verification | NativeTouchID with sheng-biometricd and stock FPC1020 and KeyMint firmware |
 | Buttons & LED | ✅ Working | Power/volume keys, status LED |
 | Camera | ✅ Working | Virtual UVC 1.1 (`QcomCamera` via `cam=1`) |
 | Apple Services | ✅ Working | Apple ID / iCloud, Mac App Store, AirPlay, Apple Music |

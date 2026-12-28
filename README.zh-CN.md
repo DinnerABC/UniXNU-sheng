@@ -4,7 +4,7 @@
 
 属于 [UniXNU](https://github.com/UniXNU/UniXNU)。小米平板 6S Pro 12.4 (`sheng`, SM8550)，基于 [UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common)。
 
-个人分支沿用 v0 分离载荷和独立 unixnu 分区。保留原厂音频、BLC2、chg5 充电限制、前台调度、内核笔（`touch-pen=4`）和原厂 biometrickitd。手写笔 App 独立维护。指纹解锁和笔低延迟仍待实机验证。
+个人分支沿用 v0 分离载荷和独立 unixnu 分区。保留原厂音频、BLC2、chg5 充电限制、前台调度、内核笔（`touch-pen=4`）和上游 NativeTouchID 服务。手写笔 App 独立维护。指纹解锁和笔低延迟仍待实机验证。
 
 主力目标：**macOS 27.3 (`26C5035r`)** (16K CPU / 4K GPU 混合页，`NativeMetal`)。
 iPadOS (`27` / `26` / `17`) 近期未维护，仍需测试。
@@ -29,7 +29,7 @@ iPadOS (`27` / `26` / `17`) 近期未维护，仍需测试。
 | 电池与充电 | ✅ 可用 | 双电量计，PD/MiPPS，官方温控与旁路，Pogo 协同 |
 | 休眠与唤醒 | ✅ 可用 | 息屏待机，合盖/电源键休眠唤醒，核级 PSCI 休眠 |
 | 光线传感器 | ✅ 可用 | QMI/SNS ALS 自动亮度 |
-| 指纹 | ✅ 可用 | FPC1020 TA，`Xiaomi Fingerprint.app`，`sudo` PAM (自备 TA) |
+| 指纹 | 待实机验证 | 上游 NativeTouchID、sheng-biometricd 和原厂 FPC1020、KeyMint 固件 |
 | 按键与指示灯 | ✅ 可用 | 电源/音量键，状态 LED |
 | 摄像头 | ✅ 可用 | Virtual UVC 1.1 (物理 `QcomCamera` 需 `cam=1`) |
 | Apple 服务 | ✅ 可用 | Apple ID / iCloud，App Store，AirPlay，Apple Music |
