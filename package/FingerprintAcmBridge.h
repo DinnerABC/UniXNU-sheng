@@ -27,46 +27,46 @@ namespace FpAcmBridge {
 //   _Cred_GetPermissions table                             = 0xfffffff00cb1a4b0
 //   _Env slot table (stride 0x98, slot 6 @ +0x390)         = 0xfffffff00cb17528
 //   _ACMKernContextCreateWithExternalForm                  = 0xfffffff00905f1c0
-//   AppleCredentialManager::ACMSecContextAddCredential     = 0xfffffff009046938
-//   AppleCredentialManager::ACMSecContextDelete            = 0xfffffff009046808
+//   _ACMKernContextAddCredentialWithScope                  = 0xfffffff00905f374
+//   _ACMKernContextDelete                                  = 0xfffffff00905f2a0
+//   _ACMKernCredentialCreate                               = 0xfffffff00905fae8
+//   _ACMKernCredentialDelete                               = 0xfffffff00905fba0
+//   _LibCall_ACMCredentialSetProperty                      = 0xfffffff009058500
 //   _Env_SetVariable                                       = 0xfffffff00901b370
 static constexpr uint64_t kRefVtablePtr         = 0xfffffff00800aa00ULL;
 static constexpr int64_t  kDeltaCredTable       = (int64_t)(0xfffffff00cb1a4b0ULL - kRefVtablePtr);
 static constexpr int64_t  kDeltaEnvSlot6        = (int64_t)(0xfffffff00cb178b8ULL - kRefVtablePtr);
 static constexpr int64_t  kDeltaCreateExtForm   = (int64_t)(0xfffffff00905f1c0ULL - kRefVtablePtr);
-static constexpr int64_t  kDeltaAddCredential   = (int64_t)(0xfffffff009046938ULL - kRefVtablePtr);
-static constexpr int64_t  kDeltaDeleteContext   = (int64_t)(0xfffffff009046808ULL - kRefVtablePtr);
+static constexpr int64_t  kDeltaAddCredential   = (int64_t)(0xfffffff00905f374ULL - kRefVtablePtr);
+static constexpr int64_t  kDeltaDeleteContext   = (int64_t)(0xfffffff00905f2a0ULL - kRefVtablePtr);
+static constexpr int64_t  kDeltaCredCreate      = (int64_t)(0xfffffff00905fae8ULL - kRefVtablePtr);
+static constexpr int64_t  kDeltaCredDelete      = (int64_t)(0xfffffff00905fba0ULL - kRefVtablePtr);
+static constexpr int64_t  kDeltaCredSetProp     = (int64_t)(0xfffffff009058500ULL - kRefVtablePtr);
 static constexpr int64_t  kDeltaEnvSetVariable  = (int64_t)(0xfffffff00901b370ULL - kRefVtablePtr);
 
 static constexpr uint64_t kExpectedSepBioMask   = 0x0002090000000000ULL;
 static constexpr uint64_t kKernelCallerBit59    = 0x0800000000000000ULL;
-static constexpr uint64_t kEnvInternalMask      = 0x2000000000000000ULL;
+// Verified in 26C5035r envSlot6 validator (0xfffffff00901e614): bit 40 (Mesa SEP)
+// is already permitted by envSlot6[3] (kExpectedSepBioMask) and allows toggling bit 0 (Touch ID).
+static constexpr uint64_t kMesaEnvCallerMask    = 0x0000010000000000ULL;
 
-// __ACMCredential header (0x20 bytes) + ACMCredentialDataBiometryMatched (0x134 bytes).
-struct __attribute__((packed)) AcmBioMatchedPayload {
-    uint32_t flags;             // +0x00: bit 2 (0x04) = Touch ID (Mesa)
-    uint8_t  identityUuid[16];  // +0x04
-    uint8_t  catacombUuid[16];  // +0x14
-    uint8_t  dbHash[32];        // +0x24
-    uint8_t  reserved[0xF0];    // +0x44..+0x133
-};
-static_assert(sizeof(AcmBioMatchedPayload) == 0x134, "AcmBioMatchedPayload must be 0x134 bytes");
-
-struct __attribute__((packed)) AcmBioMatchedCredential {
-    uint32_t type;              // +0x00: 3 = kACMCredentialTypeBiometryMatched
-    uint32_t version;           // +0x04: 1
-    uint32_t reserved0;         // +0x08: 0
-    uint32_t reserved1;         // +0x0C: 0xFFFFFFFF
-    uint64_t timestamp;         // +0x10: uptime / 0
-    uint32_t reserved2;         // +0x18: 0
-    uint32_t dataLength;        // +0x1C: sizeof(AcmBioMatchedPayload) = 0x134 (> 0x130)
-    AcmBioMatchedPayload data;  // +0x20
-};
-static_assert(sizeof(AcmBioMatchedCredential) == 0x154, "AcmBioMatchedCredential must be 0x154 bytes");
+// ACM credential property IDs for kACMCredentialTypeBiometryMatched (type 3).
+static constexpr uint32_t kAcmCredTypeBiometryMatched = 3u;
+static constexpr uint32_t kAcmBioFlagTouchId          = 0x04u;
+static constexpr uint32_t kAcmScopeContext            = 1u;
+static constexpr uint32_t kAcmPropKeybagUuid          = 0x0064u;
+static constexpr uint32_t kAcmPropBioFlags            = 0x0065u;
+static constexpr uint32_t kAcmPropBioIdentityUuid     = 0x012Cu;
+static constexpr uint32_t kAcmPropBioDbHash           = 0x012Du;
+static constexpr uint32_t kAcmPropBioCatacombUuid     = 0x012Eu;
+static constexpr uint32_t kAcmPropBioUserId           = 0x0131u;
 
 using FnCreateExtForm  = void *(*)(const void *extForm, size_t extFormLen);
-using FnAddCredential  = int32_t (*)(IOService *acm, void *handle, const void *cred, uint32_t scope);
-using FnDeleteContext  = int32_t (*)(IOService *acm, void *handle);
+using FnAddCredential  = int32_t (*)(void *handle, const void *cred, uint32_t scope);
+using FnDeleteContext  = int32_t (*)(void *handle);
+using FnCredCreate     = int32_t (*)(uint32_t type, void **outCred);
+using FnCredDelete     = int32_t (*)(void *cred);
+using FnCredSetProp    = int32_t (*)(void *cred, uint32_t propId, const void *val, size_t size);
 using FnEnvSetVariable = int32_t (*)(uint64_t callerMask, uint32_t varId, const void *data, size_t size);
 
 struct Bridge {
@@ -75,6 +75,9 @@ struct Bridge {
     FnCreateExtForm  fnCreateExtForm;
     FnAddCredential  fnAddCredential;
     FnDeleteContext  fnDeleteContext;
+    FnCredCreate     fnCredCreate;
+    FnCredDelete     fnCredDelete;
+    FnCredSetProp    fnCredSetProp;
     FnEnvSetVariable fnEnvSetVariable;
 
     template <typename Fn>
@@ -114,8 +117,7 @@ struct Bridge {
         const bool bioMaskOk = (bioAddMask == kExpectedSepBioMask) ||
                                (bioAddMask == (kExpectedSepBioMask | kKernelCallerBit59));
         const bool envMaskOk = (envVarId == 6u) &&
-                               ((envSetMask == kExpectedSepBioMask) ||
-                                (envSetMask == (kExpectedSepBioMask | kEnvInternalMask)));
+                               ((envSetMask & kMesaEnvCallerMask) != 0u);
         if (!bioMaskOk || attemptAddMask != kKernelCallerBit59 || !envMaskOk) {
             IOLog("[fingerprint] acm-bridge: layout mismatch (bio=0x%llx att=0x%llx env=%u/0x%llx); disabled\n",
                   (unsigned long long)bioAddMask, (unsigned long long)attemptAddMask,
@@ -124,14 +126,17 @@ struct Bridge {
             return false;
         }
 
-        // Enable kernel-only bit 59 on kACMCredentialTypeBiometryMatched and internal bit on env var 6.
+        // Enable kernel-only bit 59 on kACMCredentialTypeBiometryMatched; envSlot6 already
+        // permits kMesaEnvCallerMask without modifying its permission table entry.
         credTable[3 * 6 + 4] = kExpectedSepBioMask | kKernelCallerBit59;
-        envSlot6[3] = kExpectedSepBioMask | kEnvInternalMask;
 
         acm = svc; // keep retained reference
         fnCreateExtForm  = signCodePtr<FnCreateExtForm>(vtable + kDeltaCreateExtForm);
         fnAddCredential  = signCodePtr<FnAddCredential>(vtable + kDeltaAddCredential);
         fnDeleteContext  = signCodePtr<FnDeleteContext>(vtable + kDeltaDeleteContext);
+        fnCredCreate     = signCodePtr<FnCredCreate>(vtable + kDeltaCredCreate);
+        fnCredDelete     = signCodePtr<FnCredDelete>(vtable + kDeltaCredDelete);
+        fnCredSetProp    = signCodePtr<FnCredSetProp>(vtable + kDeltaCredSetProp);
         fnEnvSetVariable = signCodePtr<FnEnvSetVariable>(vtable + kDeltaEnvSetVariable);
         ready = true;
         IOLog("[fingerprint] acm-bridge: attached to AppleCredentialManager (26C5035r KE[0])\n");
@@ -141,12 +146,13 @@ struct Bridge {
     bool setBiometryAvailable(bool available) {
         if (!ready && !attach()) return false;
         uint8_t val = available ? 1u : 0u; // 1 = Touch ID (Mesa)
-        int32_t rc = fnEnvSetVariable(kEnvInternalMask, 6u, &val, sizeof(val));
+        int32_t rc = fnEnvSetVariable(kMesaEnvCallerMask, 6u, &val, sizeof(val));
         IOLog("[fingerprint] acm-bridge: setBiometryType(%u) -> %d\n", (unsigned)val, (int)rc);
         return rc == 0;
     }
 
     bool grantBiometryMatched(const uint8_t *acmExtForm, size_t acmExtLen,
+                              uint32_t userId,
                               const uint8_t identityUuid[16],
                               const uint8_t catacombUuid[16],
                               const uint8_t dbHash[32]) {
@@ -159,19 +165,23 @@ struct Bridge {
             return false;
         }
 
-        AcmBioMatchedCredential cred{};
-        cred.type = 3u; // kACMCredentialTypeBiometryMatched
-        cred.version = 1u;
-        cred.reserved1 = 0xFFFFFFFFu;
-        cred.dataLength = sizeof(AcmBioMatchedPayload);
-        cred.data.flags = 0x04u; // Touch ID (Mesa)
-        memcpy(cred.data.identityUuid, identityUuid, 16);
-        memcpy(cred.data.catacombUuid, catacombUuid, 16);
-        memcpy(cred.data.dbHash, dbHash, 32);
-
-        int32_t rc = fnAddCredential(acm, handle, &cred, 0u);
-        (void)fnDeleteContext(acm, handle);
-        IOLog("[fingerprint] acm-bridge: ACMSecContextAddCredential(BioMatched) -> %d\n", (int)rc);
+        void *cred = nullptr;
+        int32_t rc = fnCredCreate(kAcmCredTypeBiometryMatched, &cred);
+        if (rc == 0 && cred) {
+            uint32_t bioFlags = kAcmBioFlagTouchId;
+            uint32_t uid = userId ? userId : 501u;
+            uint8_t zeroKeybag[16]{};
+            if (rc == 0) rc = fnCredSetProp(cred, kAcmPropBioFlags, &bioFlags, sizeof(bioFlags));
+            if (rc == 0) rc = fnCredSetProp(cred, kAcmPropBioIdentityUuid, identityUuid, 16u);
+            if (rc == 0) rc = fnCredSetProp(cred, kAcmPropBioCatacombUuid, catacombUuid, 16u);
+            if (rc == 0) rc = fnCredSetProp(cred, kAcmPropBioDbHash, dbHash, 32u);
+            if (rc == 0) rc = fnCredSetProp(cred, kAcmPropBioUserId, &uid, sizeof(uid));
+            if (rc == 0) rc = fnCredSetProp(cred, kAcmPropKeybagUuid, zeroKeybag, sizeof(zeroKeybag));
+            if (rc == 0) rc = fnAddCredential(handle, cred, kAcmScopeContext);
+        }
+        if (cred) (void)fnCredDelete(cred);
+        (void)fnDeleteContext(handle);
+        IOLog("[fingerprint] acm-bridge: ACMKernContextAddCredentialWithScope(BioMatched) -> %d\n", (int)rc);
         return rc == 0;
     }
 };

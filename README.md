@@ -4,37 +4,22 @@
 
 Part of [UniXNU](https://github.com/UniXNU/UniXNU). Xiaomi Pad 6S Pro 12.4 (`sheng`, SM8550), based on [UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common).
 
-## DinnerABC personal tuning · chg5
+## DinnerABC downstream
 
-This is the configuration used on my dual-boot **Xiaomi Pad 6S Pro 12.4** (sheng, SM8550) running **macOS 27.3 (26C5035r)**. It builds on [upstream 82b9ecf](https://github.com/UniXNU/UniXNU-sheng/tree/82b9ecf61bb4509fd69581cc8e160cc4a2e81272) and retains the two scheduler clusters, NativeMetal and DPU implementation. Later upstream changes to display standby, backlight wake and companion revisions are outside this snapshot.
+Track the official default branch on main. Use this branch together with
+[DinnerABC/UniXNU](https://github.com/DinnerABC/UniXNU/tree/personal/sheng-macos)
+and the pinned [ShengUfs](https://github.com/DinnerABC/ShengUfs/tree/personal/sheng-macos).
+Keep the installed root partition, capacity, owner policies, identity and Data seed in local configuration.
+Never initialize Data when updating an existing installation.
 
-| Area | Personal configuration |
-| --- | --- |
-| Launch, window switching and scrolling | Three efficiency cores and five performance cores. An app bundle executable starting within two seconds of input gets a 600 ms launch hint. Window switching uses the ordinary input hint. Repeated input alongside frame submissions opens a 260 ms scrolling window. Foreground main threads and eligible Renderer threads can prefer an idle X3 while GPU submission threads retain priority. [Scheduler patch](patches/xnu-12377/sheng-edge-front-main.patch) |
-| Video and charging | Foreground Douyin uses the ordinary screen-on thermal table. The battery driver handles the HyperOS 4 ADSP property shift for gauges and authentication. With valid readings and sufficient thermal headroom, charge tier 15 contributes at most level 2 to system pressure in the normal screen-on profile. CPU, GPU, battery and other heat sources can independently raise pressure. [Thermal policy](package/ThermalLevel.h) |
-| Speakers and microphones | Upstream Dolby DAP and CS35L43 support with local stock calibration. The [16-step speaker curve](hal/ShengAudioVolume.h) starts at −51 dB, reaches −31 dB at half volume and 0 dB at maximum. Zero mutes. Defaults use 10 ms periods, four buffers in flight and 300/40 ms playback/capture safety offsets. CoreAudio timing refreshes when the service connects late. Full Dolby Atmos rendering remains unverified. |
-| Brightness | The [BLC2](package/AppleARMBacklight.cpp) KTZ8866 curve targets 15, 140 and 500 nits. Slider zero stays visible at DBV 892. Lid and display power events can still blank the panel. These targets have no independent photometer measurements. |
-| Stylus | `touch-pen=4` combines Novatek coordinates, BLE discovery, HID pressure and buttons. M80p and P81c report profiles are present. End-to-end writing still needs verification per model. |
-| Fingerprint | Experimental | FPC1020 driver and managed runtime with local TAs. See verification notes above. |
-| Storage and sessions | Dedicated `unixnu` root partition, v0 boot header and separate payload. The companion Core reuses matching read-only IPSW mounts and honors the login window's reopen choice. |
+- This branch selects `header_version = 0` and `embed_ramdisk_in_kernel = false` for the installed device.
+- The personal speaker curve uses −51 dB at the first step, −31 dB at half volume and unity at maximum.
+- Supply the original device inputs through `SHENG_STOCK_AUDIO_MANIFEST` locally. No private calibration files are provided here.
+- Maintain the speaker curve, stock DAP calibration, microphone path and timing together. The macOS driver defaults to 10 ms periods, four in-flight buffers, 300 ms playback safety and 40 ms capture safety. Reserve `audio-period-ms`, `audio-inflight`, `audio-lead-ms` and `audio-in-lead-ms` for explicit overrides.
+- Set `SHENG_BLC2=1` for the personal KTZ8866 curve. The slider stays lit at zero while lid and display power events can still blank the panel. Upstream brightness stays available without the flag.
+- Focus Pen (`touch-pen=4`) and FPC1020 Fingerprint (`fingerprint=1`) keep only pure-kernel drivers (and optional TA firmware data staging) in the image build. Optional userspace apps/PAM/tools are maintained in standalone repositories outside this build.
 
-### CPU limits while charging
-
-The [charge policy](package/ShengChargeThermal.h) supplies a fallback ceiling. The [governor](package/CpuFreqProbe.cpp) adjusts the additional limit on the performance cores and X3 according to thermal headroom. Percentages refer to each domain's non-turbo maximum and do not predict performance gains.
-
-| Charge tier | 3–6 | 7–8 | 9–11 | 12–13 | 14–15 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Qualified steady ceiling | 95% | 90% | 85% | 80% | 75% |
-| Short interaction ceiling | 100% | 95% | 90% | 85% | 80% |
-
-Bursts end with the input hint and are limited to the first 600 ms of each 1200 ms window. Passive frames cannot start one. Low power mode, excessive heat or invalid readings prevent relaxation. At tiers 0–2, at full charge or outside charging, this additional ceiling is inactive. JEITA, USB protection, firmware current limits and critical thermal safeguards remain in place. Compare `scene` and `charge_cap_pct` in `kern.unixnu_cpufreq` with `kern.unixnu_charger_diag`.
-
-### Companion sources and verification
-
-- Pair with [Core](https://github.com/DinnerABC/UniXNU/tree/347d7bce492512ad2be324667b30359d26f2514c). Use the pinned ShengUfs, QcaBluetooth and ShengHidInput submodules as local modules. ShengNovatekTouch is pinned to the revision from [upstream PR 9](https://github.com/UniXNU/ShengNovatekTouch/pull/9). Firmware uses [uefi-sheng f8cd5789](https://github.com/UniXNU/uefi-sheng/tree/f8cd5789f33614fabee0901fbb512b050efbaa58).
-- Set `SHENG_BLC2=1`, provide a local `SHENG_STOCK_AUDIO_MANIFEST` and point `SHENG_FINGERPRINT_SOURCE` at the [fingerprint client](https://github.com/DinnerABC/xiaomi-fingerprint-macos/tree/6f678239ff95aeea02a1a62b18c8a04a37b20069). Supply calibration, TAs, keys, Data seed and images locally. Preserve the installed partition, volume identity and policies when updating.
-- chg5 built and reached the desktop. Battery reporting waited for ADSP channel readiness on first boot and recovered after a reboot of the same image. The cause is open. Testing paused at full charge, so performance and power changes relative to chg4 remain unverified.
-- The current BLE tests and seven kernel pen models pass. Two legacy checks still expect the previous layout. `check-pen-port-host.py` requires the retired `PenMotion.h` filter, and `check-sheng-pen-host.py` expects a board without a pen boot argument.
+The installed profile keeps the chg5 charging limits and foreground scheduling. The kernel fingerprint service uses the original Apple `biometrickitd`. Fingerprint unlock and stylus latency still need device verification.
 
 Target: **macOS 27.3 (`26C5035r`)** (16K CPU / 4K GPU hybrid, `NativeMetal`).
 iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
@@ -56,23 +41,35 @@ iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
 | AirDrop | ✅ Working | Everyone only |
 | Bluetooth | ✅ Working | WCN7850 HCI, audio & HID |
 | Audio & Mic | ✅ Working | 8-speaker Dolby/CS35L43 HAL, 4-mic SoundWire |
-| Battery & Charge | ⚠️ See notes | Dual gauge, PD/MiPPS, bypass and personal thermal policy. ADSP startup issue observed. |
+| Battery & Charge | ✅ Working | Dual-gauge, PD/MiPPS, official thermal & bypass, pogo coordination |
 | Sleep & Wake | ✅ Working | Display standby, lid/power-button sleep & wake, core PSCI wait |
 | Ambient Light | ✅ Working | QMI/SNS ALS auto-brightness |
-| Fingerprint | Experimental | FPC1020 driver and managed runtime with local TAs. See verification notes above. |
+| Fingerprint | ✅ Kernel driver | FPC1020 QSEE/RPMB/BIO_INIT/KeyMint auth-key/IRQ-wait/sleep kernel driver (`org.unixnu.fingerprint`); optional userspace app/PAM built separately |
 | Buttons & LED | ✅ Working | Power/volume keys, status LED |
 | Camera | ✅ Working | Virtual UVC 1.1 (`QcomCamera` via `cam=1`) |
 | Apple Services | ✅ Working | Apple ID / iCloud, Mac App Store, AirPlay, Apple Music |
 
-## Historical upstream v1.0.0 installation guide
+### Checking internal display layers
 
-> The following CI and first-install instructions apply to the old upstream release. Do not use them to upgrade an installed chg5 system.
+On macOS 27.3 (`26C5035r`), take two snapshots with
+`sysctl -n kern.unixnu_disp_diag` during native video playback on the internal
+panel. Compare the `[dpu9 layers]` **latched** counters for 0 through 4 layers.
+Four is the limit. The compositor can combine several windows into one surface.
+
+The `[dpu9 video]` row counts video submissions and transitions off video.
+After a flush, `done` requires the CTL bits to clear and both DSI links to
+advance. `wait_left` and `wait_right` count submissions that waited on one
+link. `catchup` counts cases where the slower link caught up while its peer
+stayed still. Check `superseded` when a stop replaces a pending flush.
+Dedicated cursor and CPU video writeback support depend on the GOP frontend.
+
+## Setup, CI Build, and Flashing
 
 ### 1. Fork and Pin Release
 
-Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng). You **must** run CI from the **`v1.0.0`** Release tag (`main` is still a work in progress and is not ready to flash).
+Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng). You **must** run CI from the **`v1.0.1`** Release tag (`main` is still a work in progress and is not ready to flash).
 
-> **Required for `v1.0.0`**: When running CI on `v1.0.0`, you **must** set `unixnu_ref=24d4779e28a6536f18d42bdcb1ea5ce8f5a09009` (`v1.0.0` predates [configs/companion-pins.toml](configs/companion-pins.toml); future releases pin `UniXNU`, `NativeMetal`, and `uefi-sheng` automatically).
+> **Note for `v1.0.1+`**: [configs/companion-pins.toml](configs/companion-pins.toml) pins `UniXNU`, `NativeMetal`, and `uefi-sheng` automatically, so leave `unixnu_ref` and `nativemetal_ref` empty. (For historical `v1.0.0`, manually set `unixnu_ref=24d4779e28a6536f18d42bdcb1ea5ce8f5a09009`.)
 
 ### 2. Account, Seed, and Data Size
 
@@ -82,14 +79,13 @@ Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng). You **must**
 
 ### 3. Optional Proprietary Files
 
-- **Fingerprint (optional)**: Extract signed `fpcsheng.mbn` + `keymint.mbn` (matching `firmware/fingerprint/manifest.json`) from your `sheng` dump. Place in `.cache/firmware/qcom/sm8550/sheng/` (local build) or `/private/var/ngpu/firmware/qcom/sm8550/sheng/` (on device), reboot, and enroll in `Xiaomi Fingerprint.app`.
 - **Apple Music FairPlay (optional)**: Works via `MusicBridge` (EME) out of the box. For native FairPlay, extract `libCoreFP.so`, `libFPDIFor3P.so`, `libCoreADI.so`, `libCoreLSKD.so`, and `libstoreapi.so` from an `arm64-v8a` Android Apple Music APK to `/private/var/db/unixnu-corefp/lib/` on the tablet and reload `org.unixnu.corefp-helper`.
 
 ### 4. Official Apple IPSW and Root Image (First Install)
 
 1. Download Apple's `UniversalMac_27.3_26C5035r_Restore.ipsw` (URL in `UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml`).
 2. Partition per the [dual-system guide](https://unixnu.com/porting/dual-system-partition) (or dedicate `userdata`).
-3. Check out `UniXNU` at `24d4779e28a6536f18d42bdcb1ea5ce8f5a09009` for `v1.0.0` (or the commit pinned in `configs/companion-pins.toml` for later releases) and build `userdata-root.img`:
+3. Check out `UniXNU` at the commit pinned in `configs/companion-pins.toml` (for `v1.0.0`, `24d4779e28a6536f18d42bdcb1ea5ce8f5a09009`) and build `userdata-root.img`:
 
 ```sh
 ./unixnu build userdata -D ../UniXNU-sheng --os macos-27 --ipsw /path/to/UniversalMac_27.3_26C5035r_Restore.ipsw --dry-run
@@ -98,7 +94,7 @@ Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng). You **must**
 
 ### 5. Run CI
 
-In your fork: **Actions -> `package` -> Run workflow**, pick tag **`v1.0.0`** (do not use `main`, which is still a work in progress and not ready to flash), **set `unixnu_ref=24d4779e28a6536f18d42bdcb1ea5ce8f5a09009`** (leave empty on future releases that include `configs/companion-pins.toml`), and set `os=macos`, `page_size=16k`, `ram` (`8gb`/`12gb`/`16gb`/`all`), `init_data=true`, and `data_size_gib` if needed. Download `images-macos-16k-*` (and optionally back up `installation-seed-macos-16k`).
+In your fork: **Actions -> `package` -> Run workflow**, pick tag **`v1.0.1`** (do not use `main`, which is still a work in progress and not ready to flash), leave `unixnu_ref` and `nativemetal_ref` empty (pinned automatically by `configs/companion-pins.toml`; historical `v1.0.0` requires `unixnu_ref=24d4779e28a6536f18d42bdcb1ea5ce8f5a09009`), and set `os=macos`, `page_size=16k`, `ram` (`8gb`/`12gb`/`16gb`/`all`), `init_data=true`, and `data_size_gib` if needed. Download `images-macos-16k-*` (and optionally back up `installation-seed-macos-16k`).
 
 ### 6. Flash (Match RAM SKU)
 

@@ -9,6 +9,8 @@
 #include "FingerprintBiometricProtocol.h"
 #include "FingerprintAcmBridge.h"
 
+extern "C" int native_aks_bio_unlocked(void) __attribute__((weak_import));
+
 class AppleBiometricServices;
 class AppleBiometricServicesUserClient;
 
@@ -429,15 +431,19 @@ IOReturn AppleBiometricServices::handleCommand(const void *inBuf, size_t inSize,
     bool startMatch = false;
     bool cancelMatch = false;
     bool startEnroll = false;
+    bool notifyCanceled = false;
     IOLockLock(protoLock);
     int rc = proto.handleCommand(inBuf, inSize, outBuf, ioOutSize,
-                                 &startMatch, &cancelMatch, &startEnroll);
+                                 &startMatch, &cancelMatch, &startEnroll, &notifyCanceled);
     IOLockUnlock(protoLock);
 
     if (cancelMatch) {
         __atomic_store_n(&cancelRequested, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&matchRequested, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&enrollRequested, 0u, __ATOMIC_RELEASE);
+        if (notifyCanceled) {
+            notifyClients(proto.buildStatusNotification(FpMesa::kStatusOperationCanceled, bioTimestampUs()));
+        }
     }
     if (startMatch) {
         __atomic_store_n(&cancelRequested, 0u, __ATOMIC_RELEASE);
@@ -449,7 +455,13 @@ IOReturn AppleBiometricServices::handleCommand(const void *inBuf, size_t inSize,
         __atomic_store_n(&matchRequested, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&enrollRequested, 1u, __ATOMIC_RELEASE);
     }
-    if (rc != 0) {
+    if (hdrCmd == FpMesa::kCmdMatch || hdrCmd == FpMesa::kCmdCancel ||
+        hdrCmd == FpMesa::kCmdPresenceDetect || hdrCmd == FpMesa::kCmdEnroll) {
+        IOLog("[fingerprint] AppleBiometricServices op cmd=0x%x in=%zu rc=%d startM=%d ext=%d cancel=%d notifyC=%d startE=%d\n",
+              static_cast<unsigned>(hdrCmd), inSize, rc,
+              startMatch ? 1 : 0, (startMatch && proto.match.extendEnroll) ? 1 : 0,
+              cancelMatch ? 1 : 0, notifyCanceled ? 1 : 0, startEnroll ? 1 : 0);
+    } else if (rc != 0) {
         IOLog("[fingerprint] AppleBiometricServices cmd=0x%x in=%zu outCap=%zu rc=%d\n",
               static_cast<unsigned>(hdrCmd), inSize, inOutCap, rc);
     }
@@ -591,122 +603,194 @@ void AppleBiometricServices::runMatchWorker() {
         FpMesa::PendingMatch req{};
         uint8_t catacombUuid[16]{};
         uint8_t catacombHash[32]{};
+        uint32_t singleFid = 0u;
         IOLockLock(protoLock);
         req = proto.match;
         memcpy(catacombUuid, proto.catacombUuid, 16);
         memcpy(catacombHash, proto.catacombHash, 32);
+        if (proto.count == 1u) singleFid = proto.templateIds[0];
         IOLockUnlock(protoLock);
         if (!req.active) continue;
 
-        // Wait for finger touch and run real QTEE FPC1020 identify via FingerprintOperations.h.
-        bool matched = false;
-        uint32_t matchedFid = 0u;
         bool aborted = false;
-        const uint64_t deadline = nowMs() + 30000u;
+        bool matchDone = false;
+        bool needDeepSleep = false;
+        const uint64_t deadline = nowMs() + (req.extendEnroll ? 120000u : 30000u);
 
-        // Arm sensor under cmdLock when no exclusive fp-manager session is active.
-        bool armed = false;
-        uint32_t startEdges = 0u;
-        while (!armed && !aborted && nowMs() < deadline) {
-            if (__atomic_load_n(&cancelRequested, __ATOMIC_ACQUIRE) != 0u ||
-                __atomic_load_n(&stopping, __ATOMIC_ACQUIRE) != 0u ||
-                __atomic_load_n(&gFp.sleeping, __ATOMIC_ACQUIRE) != 0u) {
-                aborted = true;
-                break;
-            }
-            if (gFp.cmdLock) {
-                IOLockLock(gFp.cmdLock);
-                if (!fpSessionActive() && !legacyClients && !recovery.blocked() &&
-                    gFp.appController && gFp.state.bio_state == ShengFpBioReady) {
-                    if (fpBio(SHENG_FP_TA_BIO_BEGIN_IDENTIFY) == 0 &&
-                        fpCommand(SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_WAKEUP_SETUP) == 0) {
-                        uint32_t level = 0;
-                        if (hwIrqRead(&gFp, &level) == 0 && sheng_fp_observe_irq(&gFp.state, level, nowMs()))
-                            syncStats();
-                        startEdges = gFp.state.irq_edges;
-                        armed = true;
+        do {
+            bool matched = false;
+            uint32_t matchedFid = 0u;
+            int32_t capStatus = -1;
+            int32_t idStatus = -1;
+            uint32_t mflag = 0u;
+            uint32_t rawFid = 0u;
+            int updRc = -1;
+            uint32_t updChanged = 0u;
+
+            // Arm sensor under cmdLock when no exclusive fp-manager session is active.
+            bool armed = false;
+            uint32_t startEdges = 0u;
+            while (!armed && !aborted && nowMs() < deadline) {
+                if (__atomic_load_n(&cancelRequested, __ATOMIC_ACQUIRE) != 0u ||
+                    __atomic_load_n(&stopping, __ATOMIC_ACQUIRE) != 0u ||
+                    __atomic_load_n(&gFp.sleeping, __ATOMIC_ACQUIRE) != 0u) {
+                    aborted = true;
+                    break;
+                }
+                if (gFp.cmdLock) {
+                    IOLockLock(gFp.cmdLock);
+                    if (!fpSessionActive() && !legacyClients && !recovery.blocked() &&
+                        gFp.appController && gFp.state.bio_state == ShengFpBioReady) {
+                        if (needDeepSleep) {
+                            (void)fpCommand(SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_DEEP_SLEEP);
+                            needDeepSleep = false;
+                        }
+                        if (fpBio(SHENG_FP_TA_BIO_BEGIN_IDENTIFY) == 0 &&
+                            fpCommand(SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_WAKEUP_SETUP) == 0) {
+                            uint32_t level = 0;
+                            if (hwIrqRead(&gFp, &level) == 0 && sheng_fp_observe_irq(&gFp.state, level, nowMs()))
+                                syncStats();
+                            startEdges = gFp.state.irq_edges;
+                            armed = true;
+                        }
                     }
+                    IOLockUnlock(gFp.cmdLock);
                 }
-                IOLockUnlock(gFp.cmdLock);
+                if (!armed) IOSleep(25);
             }
-            if (!armed) IOSleep(25);
-        }
 
-        // Wait for real finger touch on FPC1020.
-        bool touched = false;
-        while (armed && !touched && !aborted && nowMs() < deadline) {
-            if (__atomic_load_n(&cancelRequested, __ATOMIC_ACQUIRE) != 0u ||
-                __atomic_load_n(&stopping, __ATOMIC_ACQUIRE) != 0u ||
-                __atomic_load_n(&gFp.sleeping, __ATOMIC_ACQUIRE) != 0u) {
-                aborted = true;
+            // Wait for real finger touch on FPC1020 (re-arm every 3s if idle to recover baseline drift).
+            bool touched = false;
+            const uint64_t rearmAt = nowMs() + 3000u;
+            while (armed && !touched && !aborted && nowMs() < deadline && nowMs() < rearmAt) {
+                if (__atomic_load_n(&cancelRequested, __ATOMIC_ACQUIRE) != 0u ||
+                    __atomic_load_n(&stopping, __ATOMIC_ACQUIRE) != 0u ||
+                    __atomic_load_n(&gFp.sleeping, __ATOMIC_ACQUIRE) != 0u) {
+                    aborted = true;
+                    break;
+                }
+                if (gFp.cmdLock) {
+                    IOLockLock(gFp.cmdLock);
+                    uint32_t level = 0;
+                    if (hwIrqRead(&gFp, &level) == 0) {
+                        if (sheng_fp_observe_irq(&gFp.state, level, nowMs())) syncStats();
+                        if (level || gFp.state.irq_edges != startEdges) touched = true;
+                    }
+                    IOLockUnlock(gFp.cmdLock);
+                }
+                if (!touched) IOSleep(15);
+            }
+
+            if (aborted) break;
+            if (!touched) {
+                if (nowMs() < deadline) {
+                    needDeepSleep = true;
+                    continue;
+                }
                 break;
             }
-            if (gFp.cmdLock) {
-                IOLockLock(gFp.cmdLock);
-                uint32_t level = 0;
-                if (hwIrqRead(&gFp, &level) == 0) {
-                    if (sheng_fp_observe_irq(&gFp.state, level, nowMs())) syncStats();
-                    if (level || gFp.state.irq_edges != startEdges) touched = true;
-                }
-                IOLockUnlock(gFp.cmdLock);
-            }
-            if (!touched) IOSleep(15);
-        }
 
-        if (touched && !aborted) {
             notifyClients(proto.buildStatusNotification(FpMesa::kStatusFingerOn, bioTimestampUs()));
             IOSleep(60); // sensor settle window matching FingerprintOperations.h
             if (gFp.cmdLock) {
                 IOLockLock(gFp.cmdLock);
                 if (!fpSessionActive() && !recovery.blocked() && gFp.appController) {
-                    int32_t status = -1;
-                    if (fpCommand(SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_CAPTURE_IMAGE, 0, &status) == 0 &&
-                        status == 0) {
-                        if (fpBio(SHENG_FP_TA_BIO_IDENTIFY, 0, &status) == 0 && status == 0) {
-                            const uint32_t mflag = sheng_fp_get_le32(fpBuffer() + 48);
-                            const uint32_t fid = sheng_fp_get_le32(fpBuffer() + 56);
-                            if (mflag == 1u && fid != 0u) {
-                                matched = true;
-                                matchedFid = fid;
+                    if (fpCommand(SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_CAPTURE_IMAGE, 0, &capStatus) == 0 &&
+                        capStatus == 0) {
+                        if (fpBio(SHENG_FP_TA_BIO_IDENTIFY, 0, &idStatus) == 0 && idStatus == 0) {
+                            mflag = sheng_fp_get_le32(fpBuffer() + 48);
+                            rawFid = sheng_fp_get_le32(fpBuffer() + 56);
+                            if (mflag != 0u) {
+                                uint32_t fid = rawFid;
+                                // FPC1020 TA may omit fid when only 1 template is enrolled.
+                                if (fid == 0u && singleFid != 0u) fid = singleFid;
+                                if (fid != 0u) {
+                                    matched = true;
+                                    matchedFid = fid;
+                                    updRc = fpBio(SHENG_FP_TA_BIO_IDENTIFY_UPDATE);
+                                    if (updRc == 0) {
+                                        updChanged = sheng_fp_get_le32(fpBuffer() + 16);
+                                    }
+                                }
                             }
                         }
                     }
                 }
                 IOLockUnlock(gFp.cmdLock);
             }
+
+            const bool badCapture = (capStatus != 0) || (static_cast<uint32_t>(idStatus) == 0xf11fc064u);
+            if (badCapture) needDeepSleep = true;
+
+            // Deliver match result (or low-quality feedback) immediately while
+            // finger is still on the sensor, matching real Apple Mesa hardware timing.
+            if (badCapture) {
+                notifyClients(proto.buildStatusNotification(FpMesa::kStatusCaptureLowQuality, bioTimestampUs()));
+                IOLog("[fingerprint] AppleBiometricServices match ext=%d lowq capSt=%d idSt=%d\n",
+                      req.extendEnroll ? 1 : 0, capStatus, idStatus);
+            } else {
+                uint8_t matchedUuid[16]{};
+                bool verified = false;
+                bool locked = false;
+                bool acmGranted = false;
+                IOLockLock(protoLock);
+                if (matched && proto.findTemplate(matchedFid, matchedUuid)) {
+                    verified = true;
+                    proto.recordMatchSuccess();
+                } else if (!req.extendEnroll) {
+                    locked = proto.recordMatchFailure();
+                }
+                if (!req.extendEnroll && (verified || locked)) {
+                    proto.match.active = false;
+                    matchDone = true;
+                }
+                IOLockUnlock(protoLock);
+
+                if (verified && req.acmContextLen > 0u) {
+                    acmGranted = acm.grantBiometryMatched(req.acmContext, req.acmContextLen,
+                                                          req.userId,
+                                                          matchedUuid, catacombUuid, catacombHash);
+                    if (acmGranted && !req.extendEnroll && &native_aks_bio_unlocked) {
+                        int aksRc = native_aks_bio_unlocked();
+                        IOLog("[fingerprint] acm-bridge: native_aks_bio_unlocked() -> %d\n", aksRc);
+                    }
+                }
+
+                IOLockLock(protoLock);
+                FpMesa::NotifyHeader hdr = proto.buildMatchNotification(
+                    verified, req.userId, verified ? matchedUuid : nullptr,
+                    verified, acmGranted, bioTimestampUs());
+                IOLockUnlock(protoLock);
+                notifyClients(hdr);
+                IOLog("[fingerprint] AppleBiometricServices match ext=%d verified=%d acm=%d locked=%d capSt=%d idSt=%d mflag=%u fid=%u updRc=%d chg=%u\n",
+                      req.extendEnroll ? 1 : 0, verified ? 1 : 0, acmGranted ? 1 : 0, locked ? 1 : 0,
+                      capStatus, idStatus, mflag, matchedFid, updRc, updChanged);
+            }
+
+            // Wait for finger lift before reporting FingerOff.
+            const uint64_t liftDeadline = nowMs() + 5000u;
+            while (nowMs() < liftDeadline && !aborted) {
+                if (__atomic_load_n(&cancelRequested, __ATOMIC_ACQUIRE) != 0u ||
+                    __atomic_load_n(&stopping, __ATOMIC_ACQUIRE) != 0u ||
+                    __atomic_load_n(&gFp.sleeping, __ATOMIC_ACQUIRE) != 0u) {
+                    aborted = true;
+                    break;
+                }
+                int32_t lost = 0;
+                IOLockLock(gFp.cmdLock);
+                const int rc = fpCommand(SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_CHECK_LOST, 0, &lost);
+                IOLockUnlock(gFp.cmdLock);
+                if (rc != 0 || lost == 1) break;
+                IOSleep(20);
+            }
             notifyClients(proto.buildStatusNotification(FpMesa::kStatusFingerOff, bioTimestampUs()));
-        }
 
-        if (aborted) continue;
+            if (!matchDone && !aborted) IOSleep(badCapture ? 250 : 150);
+        } while (!matchDone && !aborted && nowMs() < deadline);
 
-        uint8_t matchedUuid[16]{};
-        bool verified = false;
-        bool acmGranted = false;
         IOLockLock(protoLock);
-        if (matched && proto.findTemplate(matchedFid, matchedUuid)) {
-            verified = true;
-            proto.recordMatchSuccess();
-        } else if (touched) {
-            proto.recordMatchFailure();
-        }
         proto.match.active = false;
         IOLockUnlock(protoLock);
-
-        if (verified && req.acmContextLen > 0u) {
-            acmGranted = acm.grantBiometryMatched(req.acmContext, req.acmContextLen,
-                                                  matchedUuid, catacombUuid, catacombHash);
-        }
-
-        if (touched) {
-            IOLockLock(protoLock);
-            FpMesa::NotifyHeader hdr = proto.buildMatchNotification(
-                verified, req.userId, verified ? matchedUuid : nullptr,
-                verified, acmGranted, bioTimestampUs());
-            IOLockUnlock(protoLock);
-            notifyClients(hdr);
-            IOLog("[fingerprint] AppleBiometricServices match verified=%d acm=%d\n",
-                  verified ? 1 : 0, acmGranted ? 1 : 0);
-        }
     }
 }
 
@@ -765,6 +849,8 @@ void AppleBiometricServices::runNativeEnroll(const FpMesa::PendingEnroll &req) {
     uint32_t totalSamples = 0u;
     uint32_t prevRem = 0xFFFFFFFFu;
     uint32_t lastProgressRaw = 0u;
+    bool needDeepSleep = false;
+    unsigned armFailCount = 0u;
     const char *exitReason = "timeout";
     while (enrolling && !aborted && nowMs() < deadline) {
         if (__atomic_load_n(&cancelRequested, __ATOMIC_ACQUIRE) != 0u) {
@@ -779,28 +865,40 @@ void AppleBiometricServices::runNativeEnroll(const FpMesa::PendingEnroll &req) {
             break;
         }
 
-        // Arm wakeup IRQ.
+        // Arm wakeup IRQ; reset capacitive baseline via DEEP_SLEEP after bad capture or idle re-arm.
         uint32_t startEdges = 0u;
         bool armed = false;
+        int armRc = -1;
         IOLockLock(gFp.cmdLock);
         if (!fpSessionActive() && !recovery.blocked() && gFp.appController) {
-            if (fpCommand(SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_WAKEUP_SETUP) == 0) {
+            if (needDeepSleep) {
+                (void)fpCommand(SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_DEEP_SLEEP);
+                needDeepSleep = false;
+            }
+            armRc = fpCommand(SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_WAKEUP_SETUP);
+            if (armRc == 0) {
                 uint32_t level = 0u;
                 if (hwIrqRead(&gFp, &level) == 0 && sheng_fp_observe_irq(&gFp.state, level, nowMs()))
                     syncStats();
                 startEdges = gFp.state.irq_edges;
                 armed = true;
+                armFailCount = 0u;
             }
         }
         IOLockUnlock(gFp.cmdLock);
         if (!armed) {
-            IOSleep(25);
+            if (++armFailCount == 1u || (armFailCount % 20u) == 0u) {
+                IOLog("[fingerprint] native enroll WAKEUP_SETUP failed rc=%d count=%u\n", armRc, armFailCount);
+            }
+            needDeepSleep = true;
+            IOSleep(50);
             continue;
         }
 
-        // Wait for touch.
+        // Wait for touch; re-arm every 3s if idle to recover from FPC1020 capacitive baseline drift.
         bool touched = false;
-        while (!touched && !aborted && nowMs() < deadline) {
+        const uint64_t rearmAt = nowMs() + 3000u;
+        while (!touched && !aborted && nowMs() < deadline && nowMs() < rearmAt) {
             if (__atomic_load_n(&cancelRequested, __ATOMIC_ACQUIRE) != 0u) {
                 exitReason = "cancel";
                 aborted = true;
@@ -821,7 +919,14 @@ void AppleBiometricServices::runNativeEnroll(const FpMesa::PendingEnroll &req) {
             IOLockUnlock(gFp.cmdLock);
             if (!touched) IOSleep(15);
         }
-        if (aborted || !touched) break;
+        if (aborted) break;
+        if (!touched) {
+            if (nowMs() < deadline) {
+                needDeepSleep = true;
+                continue;
+            }
+            break;
+        }
 
         notifyClients(proto.buildStatusNotification(FpMesa::kStatusFingerOn, bioTimestampUs()));
         IOSleep(60);
@@ -896,8 +1001,21 @@ void AppleBiometricServices::runNativeEnroll(const FpMesa::PendingEnroll &req) {
               static_cast<unsigned>(feedbackOrdinal), endRc, newFid, idsRc, count);
 
         // Wait for finger lift.
+        const bool badCapture = (capRc != 0 || capStatus != 0);
+        if (badCapture) needDeepSleep = true;
         const uint64_t liftDeadline = nowMs() + 5000u;
         while (nowMs() < liftDeadline && !aborted) {
+            if (__atomic_load_n(&cancelRequested, __ATOMIC_ACQUIRE) != 0u) {
+                exitReason = "cancel";
+                aborted = true;
+                break;
+            }
+            if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) != 0u ||
+                __atomic_load_n(&gFp.sleeping, __ATOMIC_ACQUIRE) != 0u) {
+                exitReason = "sleep_or_stop";
+                aborted = true;
+                break;
+            }
             int32_t lost = 0;
             IOLockLock(gFp.cmdLock);
             const int rc = fpCommand(SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_CHECK_LOST, 0, &lost);
@@ -907,7 +1025,7 @@ void AppleBiometricServices::runNativeEnroll(const FpMesa::PendingEnroll &req) {
         }
         notifyClients(proto.buildStatusNotification(FpMesa::kStatusFingerOff, bioTimestampUs()));
         if (done) break;
-        IOSleep(150);
+        IOSleep(badCapture ? 250 : 150);
     }
 
     if (enrolling) {
@@ -974,7 +1092,7 @@ IOReturn AppleBiometricServicesUserClient::externalMethod(uint32_t selector,
     void *inAlloc = nullptr;
     size_t inAllocSize = 0u;
 
-    if (!inBuf && args->structureInputDescriptor) {
+    if (args->structureInputDescriptor != nullptr) {
         const IOByteCount descLen = args->structureInputDescriptor->getLength();
         if (descLen > kMaxOolBytes) {
             IOLog("[fingerprint] externalMethod OOL in too large: %llu > %zu\n",
@@ -1007,7 +1125,7 @@ IOReturn AppleBiometricServicesUserClient::externalMethod(uint32_t selector,
     size_t outSize = args->structureOutputSize;
     void *outAlloc = nullptr;
     size_t outAllocSize = 0u;
-    const bool useOutDesc = (!outBuf && args->structureOutputDescriptor != nullptr);
+    const bool useOutDesc = (args->structureOutputDescriptor != nullptr);
     if (useOutDesc) {
         const IOByteCount descLen = args->structureOutputDescriptor->getLength();
         if (descLen > kMaxOolBytes) {

@@ -213,7 +213,8 @@ int main(void) {
     assert(sheng_fp_get_le32(cmdbuf + 0x04) == SHENG_FP_TA_HW_AUTH_SET_KEY);
     assert(sheng_fp_get_le32(cmdbuf + 0x14) == 32u);
     assert(memcmp(cmdbuf + 0x18, km_rsp + 16u, 32u) == 0);
-    assert(SHENG_FP_CTL_SYNC_AUTH_KEY == 5 && SHENG_FP_CTL_WAIT_IRQ == 6 && SHENG_FP_CTL_DEEP_SLEEP == 7);
+    assert(SHENG_FP_CTL_BIO_UNLOCKED == 5 && SHENG_FP_CTL_ACM_MATCH == 6 &&
+           SHENG_FP_CTL_SYNC_AUTH_KEY == 7 && SHENG_FP_CTL_WAIT_IRQ == 8 && SHENG_FP_CTL_DEEP_SLEEP == 9);
 
     bio_ok.stage = ShengFpStageReady;
     bio_ok.auth_key_synced = 1u;

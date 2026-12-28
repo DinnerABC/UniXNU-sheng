@@ -79,6 +79,7 @@ enum NotifyType : uint32_t {
 enum StatusOrdinal : uint64_t {
     kStatusFingerOn             = 0x3Fu, // 63
     kStatusFingerOff            = 0x40u, // 64
+    kStatusOperationCanceled    = 0x42u, // 66 -> triggers biometrickitd switchToNextBioOperation:
     kStatusTemplateListUpdated  = 0x49u, // 73
     kStatusCaptureLowQuality    = 0x56u, // 86 -> BKFingerprintCaptureErrorLowQuality
     kStatusCaptureNoNewInfo     = 0x58u, // 88 -> BKFingerprintCaptureErrorNoNewInfo
@@ -385,6 +386,7 @@ static inline void deriveCatacombUuid(uint32_t userId, uint8_t out[16]) {
 
 struct PendingMatch {
     bool     active;
+    bool     extendEnroll;
     uint32_t flags;
     uint32_t userId;
     uint32_t acmContextLen;
@@ -453,6 +455,7 @@ struct ProtocolState {
     bool     catalogLoaded;
     bool     bioLockout;
     bool     unlockTokenDropped;
+    bool     presenceDetectActive;
     uint32_t consecutiveFailures;
     PendingMatch match;
     PendingEnroll enroll;
@@ -590,12 +593,16 @@ struct ProtocolState {
     // Sets *outStartMatch = true when kCmdMatch succeeds and the caller should arm the sensor.
     // Sets *outCancelMatch = true when kCmdCancel is received.
     // Sets *outStartEnroll = true when kCmdEnroll succeeds and the caller should run QTEE enroll.
+    // Sets *outNotifyCanceled = true when kCmdCancel terminates an active Enroll/Match/PresenceDetect
+    // so the caller emits kStatusOperationCanceled (0x42) and biometrickitd pops activeBioOpsQueue[0].
     int handleCommand(const void *inBuf, size_t inSize, void *outBuf, size_t *ioOutSize,
                       bool *outStartMatch, bool *outCancelMatch,
-                      bool *outStartEnroll = nullptr) {
+                      bool *outStartEnroll = nullptr,
+                      bool *outNotifyCanceled = nullptr) {
         if (outStartMatch) *outStartMatch = false;
         if (outCancelMatch) *outCancelMatch = false;
         if (outStartEnroll) *outStartEnroll = false;
+        if (outNotifyCanceled) *outNotifyCanceled = false;
         if (!inBuf || inSize < sizeof(CmdHeader)) return -1;
 
         CmdHeader hdr{};
@@ -776,11 +783,14 @@ struct ProtocolState {
             MatchCommandIn req{};
             memcpy(&req, payload, sizeof(req));
             match.active = true;
+            enroll.active = false;
+            presenceDetectActive = false;
             match.flags = req.flags;
             match.userId = req.userId ? req.userId : ownerUid;
             memset(match.acmContext, 0, sizeof(match.acmContext));
             if (req.acmContextLen <= kMaxAcmContextLen) {
                 // Standard Match with optional externalized ACM context (0..32 bytes).
+                match.extendEnroll = false;
                 match.acmContextLen = req.acmContextLen;
                 if (req.acmContextLen > 0u) {
                     memcpy(match.acmContext, req.acmContext, req.acmContextLen);
@@ -788,6 +798,7 @@ struct ProtocolState {
             } else {
                 // Identity-scoped Match / ExtendEnroll (biometrickitd packs 20-byte
                 // IdentityEntry { userId, uuid[16] } at offset +0x08 instead of acmContextLen).
+                match.extendEnroll = true;
                 match.acmContextLen = 0u;
             }
             if (outStartMatch) *outStartMatch = true;
@@ -801,18 +812,29 @@ struct ProtocolState {
             memcpy(&req, payload, sizeof(req));
             match.active = false;
             enroll.active = true;
+            presenceDetectActive = false;
             enroll.flags = req.flags;
             enroll.userId = req.userId ? req.userId : ownerUid;
             if (outStartEnroll) *outStartEnroll = true;
             if (ioOutSize) *ioOutSize = 0u;
             return 0;
         }
-        case kCmdCancel: {
+        case kCmdPresenceDetect: {
             match.active = false;
             enroll.active = false;
+            presenceDetectActive = true;
+            if (ioOutSize) *ioOutSize = 0u;
+            return 0;
+        }
+        case kCmdCancel: {
+            const bool hadActive = match.active || enroll.active || presenceDetectActive;
+            match.active = false;
+            enroll.active = false;
+            presenceDetectActive = false;
             memset(match.acmContext, 0, sizeof(match.acmContext));
             match.acmContextLen = 0u;
             if (outCancelMatch) *outCancelMatch = true;
+            if (outNotifyCanceled) *outNotifyCanceled = hadActive;
             if (ioOutSize) *ioOutSize = 0u;
             return 0;
         }

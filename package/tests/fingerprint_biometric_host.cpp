@@ -281,7 +281,7 @@ static void testMatchQueueAndLockout() {
     size_t inLen = packCmd(in, FpMesa::kCmdMatch, 0, 0, &extReq, sizeof(extReq));
     size_t outLen = 0;
     assert(st.handleCommand(in, inLen, nullptr, &outLen, &startMatch, &cancelMatch) == 0);
-    assert(startMatch && !cancelMatch && st.match.active && st.match.acmContextLen == 0u);
+    assert(startMatch && !cancelMatch && st.match.active && st.match.extendEnroll && st.match.acmContextLen == 0u);
 
     // Reverse UUID -> template ID lookup (for kCmdRemoveIdentity)
     uint8_t lookupUuid[16]{};
@@ -324,11 +324,31 @@ static void testMatchQueueAndLockout() {
     outLen = sizeof(pulled);
     assert(st.handleCommand(in, inLen, pulled, &outLen, &startMatch, &cancelMatch) != 0);
 
-    // Cancel clears active match
+    // Cancel clears active match and requests 0x42 OperationCanceled notification
+    bool notifyCanceled = false;
     inLen = packCmd(in, FpMesa::kCmdCancel, 0, 0, nullptr, 0);
     outLen = 0;
-    assert(st.handleCommand(in, inLen, nullptr, &outLen, &startMatch, &cancelMatch) == 0);
-    assert(cancelMatch && !st.match.active && st.match.acmContextLen == 0u);
+    assert(st.handleCommand(in, inLen, nullptr, &outLen, &startMatch, &cancelMatch, nullptr, &notifyCanceled) == 0);
+    assert(cancelMatch && notifyCanceled && !st.match.active && st.match.acmContextLen == 0u);
+
+    // Second cancel while idle must NOT emit a spurious 0x42
+    inLen = packCmd(in, FpMesa::kCmdCancel, 0, 0, nullptr, 0);
+    outLen = 0;
+    assert(st.handleCommand(in, inLen, nullptr, &outLen, &startMatch, &cancelMatch, nullptr, &notifyCanceled) == 0);
+    assert(cancelMatch && !notifyCanceled);
+
+    // PresenceDetect (0x26) followed by Cancel (0x0C) must emit 0x42 so ExtendEnroll pops fdet
+    inLen = packCmd(in, FpMesa::kCmdPresenceDetect, 1, 0, nullptr, 0);
+    outLen = 0;
+    assert(st.handleCommand(in, inLen, nullptr, &outLen, &startMatch, &cancelMatch, nullptr, &notifyCanceled) == 0);
+    assert(st.presenceDetectActive && !startMatch && !cancelMatch && !notifyCanceled);
+
+    inLen = packCmd(in, FpMesa::kCmdCancel, 1, 0, nullptr, 0);
+    outLen = 0;
+    assert(st.handleCommand(in, inLen, nullptr, &outLen, &startMatch, &cancelMatch, nullptr, &notifyCanceled) == 0);
+    assert(cancelMatch && notifyCanceled && !st.presenceDetectActive);
+    FpMesa::NotifyHeader chdr = st.buildStatusNotification(FpMesa::kStatusOperationCanceled, 123456ULL);
+    assert(chdr.messageType == FpMesa::kNotifyStatus && chdr.ordinal == 0x42u && chdr.dataSize == 0u);
 
     // 5 consecutive failures trigger bio lockout -> match rejected until unlocked
     for (uint32_t i = 0; i < FpMesa::kMaxConsecutiveFailures - 1u; ++i) {
