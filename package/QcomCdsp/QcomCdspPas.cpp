@@ -30,9 +30,9 @@
 
 #include "ShengCdspPlatform.h"
 extern "C" {
-#include "BaldurCdsp.h"
-#include "BaldurCdspMmu.h"
-#include "BaldurCdspProto.h"
+#include "QcomCdsp.h"
+#include "QcomCdspMmu.h"
+#include "QcomCdspProto.h"
 #include "QcomFastrpcListener.h"
 }
 

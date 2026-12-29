@@ -6,7 +6,7 @@
  * to userspace baldur-aned -> Hexagon HTP v81 NPU / Adreno 840 Metal fallback.
  *
  * Opt-in via boot-arg `baldur-ane=1` or `sysctl -w hw.baldur_ane_enable=1`.
- * Deferred MetaClass constructor (__GLOBAL__sub_I_BaldurVirtAne.cpp); zero
+ * Deferred MetaClass constructor (__GLOBAL__sub_I_NativeVirtAne.cpp); zero
  * allocations or threads when disabled; rejects WindowServer synchronous calls.
  */
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -34,7 +34,7 @@
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 
-#include "BaldurVirtAne.h"
+#include "NativeVirtAne.h"
 
 extern "C" {
 extern IOReturn (*baldur_ane_scratch_call)(IOUserClient *, IOExternalMethodArguments *);
@@ -48,7 +48,7 @@ kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 extern kmod_info_t g_kernel_kmod_info;
 
 extern "C" void baldur_ane_meta_init(void)
-    __asm__("__GLOBAL__sub_I_BaldurVirtAne.cpp");
+    __asm__("__GLOBAL__sub_I_NativeVirtAne.cpp");
 
 class AppleVirtIONeuralEngineDevice;
 class AppleVirtIONeuralEngineDeviceUserClient;

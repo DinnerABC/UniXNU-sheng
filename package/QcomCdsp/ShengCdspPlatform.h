@@ -3,7 +3,7 @@
  * Xiaomi Pad 6S Pro (sheng, SM8550 / Kailua) platform shim for BaldurCdsp
  * (Hexagon HTP v73 Compute DSP / NPU).
  *
- * Maps BaldurCdspPas.cpp onto sheng's verified SM8550 hardware constants and
+ * Maps QcomCdspPas.cpp onto sheng's verified SM8550 hardware constants and
  * shared kernel primitives (ShengAdsp.h, ShengScm.h, AppsSmmuLock.h,
  * AdspFirmware.c, QcomMdt.h, QcomSmem.h, QcomSmp2p.h, QcomGlink.h).
  */

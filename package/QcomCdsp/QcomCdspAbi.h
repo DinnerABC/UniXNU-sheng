@@ -3,7 +3,7 @@
  * Adapted from Baldur for Xiaomi Pad 6S Pro (sheng, SM8550)
  * Shared Kernel <-> Userspace ABI for BaldurCdsp (Hexagon HTP v73 NPU FastRPC).
  *
- * Used by both BaldurCdspService.cpp (IOUserClient) and userspace libcdsprpc.dylib /
+ * Used by both QcomCdspService.cpp (IOUserClient) and userspace libcdsprpc.dylib /
  * cdsp-smoke via IOKit IOConnectCallStructMethod + IOConnectMapMemory64.
  */
 #ifndef BALDUR_CDSP_ABI_H
