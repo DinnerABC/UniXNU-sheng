@@ -452,7 +452,8 @@ void onFastrpcReceive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32
 		if (rt->resp[i].used && !rt->resp[i].done &&
 		    baldur_cdsp_ctx_matches(rsp.ctx, rt->resp[i].wantCtx)) {
 			rt->resp[i].rsp  = rsp;
-			rt->resp[i].done = !rsp.is_early_wakeup;
+			__atomic_store_n(&rt->resp[i].rsp.is_early_wakeup, rsp.is_early_wakeup, __ATOMIC_RELEASE);
+			__atomic_store_n(&rt->resp[i].done, !rsp.is_early_wakeup, __ATOMIC_RELEASE);
 			IOLockWakeup(rt->lock, &rt->resp[i], false);
 			break;
 		}
@@ -1221,39 +1222,51 @@ int cdspInvokeRaw(CdspRuntime *rt, uint32_t pd, int32_t clientId,
 
 	wakeWorker(rt, kEvSend);
 
-	/* Wait for matching GLINK response. */
+	/* Short bounded spin-poll avoids XNU thread sleep/wakeup for fast HVX ops. */
 	uint64_t dl = 0ULL;
 	clock_interval_to_deadline(timeoutMs, NSEC_PER_MSEC, &dl);
+	uint64_t spinDl = 0ULL;
+	clock_interval_to_deadline(120U, NSEC_PER_USEC, &spinDl);
+	if (spinDl > dl) spinDl = dl;
+
+	auto &resp = rt->resp[slot];
+	auto *poll = reinterpret_cast<uint32_t *>(rt->arenaVa + 40U * nbufs + 384U);
+	while (mach_absolute_time() < spinDl) {
+		if (__atomic_load_n(&resp.done, __ATOMIC_ACQUIRE)) break;
+		if (__atomic_load_n(&resp.rsp.is_early_wakeup, __ATOMIC_ACQUIRE) &&
+		    __atomic_load_n(poll, __ATOMIC_ACQUIRE) == 0xABBCCDDEU) break;
+		__asm__ volatile("yield" ::: "memory");
+	}
+
 	bool got = false;
 	struct baldur_fastrpc_rsp rsp = {};
 	IOLockLock(rt->lock);
-	while (!rt->resp[slot].done) {
+	while (!__atomic_load_n(&resp.done, __ATOMIC_ACQUIRE)) {
 		uint64_t until = dl;
-		if (rt->resp[slot].rsp.is_early_wakeup) {
-			auto *poll = reinterpret_cast<uint32_t *>(rt->arenaVa + 40U * nbufs + 384U);
+		if (__atomic_load_n(&resp.rsp.is_early_wakeup, __ATOMIC_ACQUIRE)) {
 			if (__atomic_load_n(poll, __ATOMIC_ACQUIRE) == 0xABBCCDDEU) {
-				rt->resp[slot].done = true;
+				__atomic_store_n(&resp.done, true, __ATOMIC_RELEASE);
 				break;
 			}
-			clock_interval_to_deadline(1U, NSEC_PER_MSEC, &until);
+			clock_interval_to_deadline(200U, NSEC_PER_USEC, &until);
 			if (until > dl) until = dl;
 		}
 		if (mach_absolute_time() >= dl) break;
-		(void)IOLockSleepDeadline(rt->lock, &rt->resp[slot], until, THREAD_UNINT);
+		(void)IOLockSleepDeadline(rt->lock, &resp, until, THREAD_UNINT);
 	}
-	got = rt->resp[slot].done;
-	if (got) rsp = rt->resp[slot].rsp;
-	rt->resp[slot].used = false;
-	rt->resp[slot].done = false;
+	got = __atomic_load_n(&resp.done, __ATOMIC_ACQUIRE);
+	if (got) rsp = resp.rsp;
+	resp.used = false;
+	__atomic_store_n(&resp.done, false, __ATOMIC_RELEASE);
 	if (!got) {
 		__atomic_store_n(&rt->txPending, 0U, __ATOMIC_RELEASE);
 		rt->mmu.sync_failed = true; /* DSP may still own the arena and DMA pages. */
 	}
 	IOLockUnlock(rt->lock);
 
-	rt->smmuGfsr = rd32Abs(reinterpret_cast<uintptr_t>(rt->smmuW.va), 0x48U);
-	rt->smmuCbfsr = rd32Abs(rt->cbVa, 0x58U);
 	if (!got) {
+		rt->smmuGfsr = rd32Abs(reinterpret_cast<uintptr_t>(rt->smmuW.va), 0x48U);
+		rt->smmuCbfsr = rd32Abs(rt->cbVa, 0x58U);
 		baldur_boot_log("BALDUR-CDSP: invoke timeout handle=%u sc=0x%08x pid=%d tid=%d rev=%u\n",
 		                handle, sc, plan.msg.pid, plan.msg.tid,
 		                __atomic_load_n(&rt->revCalls, __ATOMIC_RELAXED));
@@ -1694,6 +1707,10 @@ baldur_cdsp_get_status(struct baldur_cdsp_status_out *out)
 	out->last_err    = __atomic_load_n(&rt->lastErr, __ATOMIC_ACQUIRE);
 	out->cb_reg      = rt->cbReg;
 	out->cb_bank     = rt->cbBank;
+	if (rt->smmuW.va && rt->cbVa) {
+		rt->smmuGfsr = rd32Abs(reinterpret_cast<uintptr_t>(rt->smmuW.va), 0x48U);
+		rt->smmuCbfsr = rd32Abs(rt->cbVa, 0x58U);
+	}
 	out->smmu_gfsr   = rt->smmuGfsr;
 	out->smmu_cbfsr  = rt->smmuCbfsr;
 	out->glink_up    = __atomic_load_n(&rt->fastrpcUp, __ATOMIC_ACQUIRE);
