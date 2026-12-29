@@ -1665,6 +1665,99 @@ cdsp_probe_ctl SYSCTL_HANDLER_ARGS
 	return EINVAL;
 }
 
+static int32_t gDirectSmokeResult = 0;
+static char    gDirectSmokeText[160] = "not_run";
+
+static int
+cdsp_direct_status_read SYSCTL_HANDLER_ARGS
+{
+	(void)arg1; (void)arg2;
+	char buf[160];
+	strlcpy(buf, gDirectSmokeText, sizeof(buf));
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1U);
+}
+
+static int
+cdsp_direct_smoke_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)arg1; (void)arg2;
+	int val = __atomic_load_n(&gDirectSmokeResult, __ATOMIC_RELAXED);
+	if (req->newptr && req->newlen != sizeof(val)) return EINVAL;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr) return err;
+	if (val != 1) return EINVAL;
+
+	if (!baldur_cdsp_ready()) {
+		snprintf(gDirectSmokeText, sizeof(gDirectSmokeText), "rc=-ENXIO not_ready");
+		__atomic_store_n(&gDirectSmokeResult, -ENXIO, __ATOMIC_RELAXED);
+		return 0;
+	}
+
+	void *sess = baldur_cdsp_session_open();
+	if (!sess) {
+		snprintf(gDirectSmokeText, sizeof(gDirectSmokeText), "rc=-ENOMEM open_failed");
+		__atomic_store_n(&gDirectSmokeResult, -ENOMEM, __ATOMIC_RELAXED);
+		return 0;
+	}
+
+	int rc = 0;
+	struct baldur_cdsp_attach_req areq = {};
+	struct baldur_cdsp_attach_out aout = {};
+	struct baldur_cdsp_dsp_info_out info = {};
+	struct baldur_cdsp_alloc_dma_out dma = {};
+	uint64_t t0 = 0ULL, t1 = 0ULL, ns = 0ULL;
+	uint32_t arch = 0U, hvx = 0U;
+	bool dmaOk = false;
+
+	areq.pd = BALDUR_CDSP_PD_ROOT;
+	areq.attrs = 0U;
+	rc = baldur_cdsp_session_attach(sess, &areq, &aout);
+	if (rc == 0 && aout.dsp_retval == 0) {
+		t0 = mach_absolute_time();
+		rc = baldur_cdsp_session_get_dsp_info(sess, &info);
+		t1 = mach_absolute_time();
+		absolutetime_to_nanoseconds(t1 - t0, &ns);
+		if (rc == 0 && info.dsp_retval == 0 && info.count >= 4U) {
+			arch = info.attrs[0];
+			hvx  = info.attrs[1];
+		} else if (rc == 0) {
+			rc = info.dsp_retval ? info.dsp_retval : -EIO;
+		}
+	} else if (rc == 0) {
+		rc = aout.dsp_retval ? aout.dsp_retval : -EIO;
+	}
+
+	if (rc == 0) {
+		rc = baldur_cdsp_session_alloc_dma(sess, 4096U, &dma);
+		if (rc == 0 && dma.handle != 0U && dma.iova != 0U) {
+			auto *desc = static_cast<IOBufferMemoryDescriptor *>(
+				baldur_cdsp_session_lookup_dma_desc(sess, dma.handle));
+			if (desc && desc->getBytesNoCopy() != nullptr) {
+				dmaOk = true;
+			}
+			if (desc) desc->release();
+			(void)baldur_cdsp_session_free_dma(sess, dma.handle);
+		}
+	}
+	baldur_cdsp_session_close(sess);
+
+	const unsigned long long rtt_us = static_cast<unsigned long long>(ns / 1000ULL);
+	if (rc == 0 && dmaOk) {
+		__atomic_store_n(&gDirectSmokeResult, 1, __ATOMIC_RELAXED);
+		snprintf(gDirectSmokeText, sizeof(gDirectSmokeText),
+		         "PASS pd=0 arch=0x%x hvx128=%u dma_iova=0x%x rtt_us=%llu",
+		         arch, hvx, dma.iova, rtt_us);
+		baldur_boot_log("QCOM-CDSP: direct_smoke %s\n", gDirectSmokeText);
+	} else {
+		const int failRc = rc ? rc : -EIO;
+		__atomic_store_n(&gDirectSmokeResult, failRc, __ATOMIC_RELAXED);
+		snprintf(gDirectSmokeText, sizeof(gDirectSmokeText),
+		         "FAIL rc=%d dma_ok=%d rtt_us=%llu", failRc, dmaOk ? 1 : 0, rtt_us);
+		baldur_boot_log("QCOM-CDSP: direct_smoke %s\n", gDirectSmokeText);
+	}
+	return 0;
+}
+
 static int
 cdsp_spin_us_ctl SYSCTL_HANDLER_ARGS
 {
@@ -1686,6 +1779,12 @@ SYSCTL_PROC(_hw, OID_AUTO, qcom_cdsp_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 
 SYSCTL_PROC(_hw, OID_AUTO, qcom_cdsp_spin_us, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, cdsp_spin_us_ctl, "I", "Bounded FastRPC invoke spin-poll window in us (0..2000, default 400)");
+
+SYSCTL_PROC(_hw, OID_AUTO, qcom_cdsp_direct_smoke, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, cdsp_direct_smoke_ctl, "I", "Write 1 to run kernel-direct CDSP FastRPC + DMA smoke test");
+
+SYSCTL_PROC(_hw, OID_AUTO, qcom_cdsp_direct_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, cdsp_direct_status_read, "A", "Last kernel-direct CDSP smoke result");
 
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cdsp_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, cdsp_status_read, "A", "SM8550 Hexagon HTP v73 CDSP/NPU PAS, SMMU & FastRPC status");
@@ -2167,6 +2266,27 @@ baldur_cdsp_session_lookup_dma_desc(void *sess, uint32_t handle)
 	}
 	IOLockUnlock(rt->lock);
 	return d;
+}
+
+extern "C" int
+baldur_cdsp_session_invoke_kargs(void *sess, uint32_t handle, uint32_t sc,
+                                 struct baldur_cdsp_karg *args, uint32_t nbufs,
+                                 uint32_t timeout_ms, int32_t *dsp_rv)
+{
+	auto *s = static_cast<CdspSession *>(sess);
+	CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
+	if (!s || !rt) return -EINVAL;
+	const uint32_t nin  = BALDUR_FRPC_SCALARS_INBUFS(sc);
+	const uint32_t nout = BALDUR_FRPC_SCALARS_OUTBUFS(sc);
+	if (nbufs > BALDUR_CDSP_MAX_ARGS || nbufs != nin + nout) return -EINVAL;
+	if (nbufs > 0U && !args) return -EINVAL;
+	for (uint32_t i = 0U; i < nbufs; ++i) {
+		if (!args[i].is_dma) {
+			if (args[i].len > BALDUR_CDSP_MAX_INLINE_BYTES) return -E2BIG;
+			if (args[i].len > 0U && !args[i].ptr) return -EINVAL;
+		}
+	}
+	return cdspInvokeRaw(rt, s->pd, s->clientId, handle, sc, args, nbufs, timeout_ms, dsp_rv);
 }
 
 extern "C" int
