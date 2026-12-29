@@ -492,7 +492,8 @@ int reverseLookup(void *opaque, const char *path, uint8_t **data, uint32_t *len)
 		if (*p == '/') base = p + 1;
 	}
 	unsigned idx = 0U;
-	if (strcmp(base, "libbaldur_htp_skel.so") == 0) {
+	if (strcmp(base, "libbaldur_htp_skel.so") == 0 ||
+	    strcmp(base, "libqcom_htp_skel.so") == 0) {
 		idx = 0U;
 	} else if (strcmp(base, "libggml-htp-v73.so") == 0) {
 		idx = 1U;
@@ -514,7 +515,8 @@ int reverseOpenFd(void *opaque, const char *path, int32_t *outFd, int32_t *outLe
 		if (*p == '/') base = p + 1;
 	}
 	unsigned idx = 0U;
-	if (strcmp(base, "libbaldur_htp_skel.so") == 0) {
+	if (strcmp(base, "libbaldur_htp_skel.so") == 0 ||
+	    strcmp(base, "libqcom_htp_skel.so") == 0) {
 		idx = 0U;
 	} else if (strcmp(base, "libggml-htp-v73.so") == 0) {
 		idx = 1U;
