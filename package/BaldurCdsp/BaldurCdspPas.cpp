@@ -1646,6 +1646,12 @@ cdsp_probe_ctl SYSCTL_HANDLER_ARGS
 	return EINVAL;
 }
 
+SYSCTL_PROC(_hw, OID_AUTO, qcom_cdsp_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, cdsp_status_read, "A", "Qualcomm Hexagon HTP CDSP/NPU PAS, SMMU & FastRPC status");
+
+SYSCTL_PROC(_hw, OID_AUTO, qcom_cdsp_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, cdsp_probe_ctl, "I", "Write 1 to cold-boot Qualcomm Hexagon HTP CDSP/NPU");
+
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cdsp_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, cdsp_status_read, "A", "SM8550 Hexagon HTP v73 CDSP/NPU PAS, SMMU & FastRPC status");
 
