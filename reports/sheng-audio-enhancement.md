@@ -1,8 +1,8 @@
 # Native DAP development, 2026-11-30
 
 Current av3/av4 status:
-- **av3 (DAP stability)**: Stock `Forte.acdb` default CKV enabled Dolby DAP (`0x4615`, `MID 0x100108db`) Volume Leveler (`0x1073c`/`0x1073d`), Media Intelligence dynamic steering (`0x108e5`..`0x108e8`), and Dialogue Enhancer (`0x10738`), causing automatic volume pumping when HAL applied pre-DAP attenuation. `scripts/sheng_stock_audio.py` now overrides those 7 four-byte PIDs from `1` to `0` while keeping DAP enable (`0x10904=1`), static speaker tuning, 4-channel 24-bit TDM, and 6-amplifier CS35L43 Halo Protection. Deployed on `boot_b` (`macOS 27.3 / 26C5035r`, UUID `37775E54-22B2-40B4-AA3B-65D13E0443B3`); user confirmed automatic volume pumping is resolved.
-- **av4 (volume curve)**: Preserves all 7 DAP stability overrides and starts coarse step 1 at `-51.0 dB` (previous step 5), rising smoothly to `0.0 dB` (`-51, -48.5, -46, -43.5, -40.5, -37.5, -34.5, -31, -27.5, -24, -20, -16, -12, -8, -4, 0 dB`, with exact mute at step 0 and `-72..-51 dB` fine range below step 1). Deployed on `boot_b` (UUID `CD7B79CB-18B8-436B-A8AB-C5E1B048A0AC`); live HAL binary hash matches the new build and desktop/audio services are running. Subjective listening across steps 1..16 remains pending user confirmation.
+- **av3 (DAP stability)**: Stock `Forte.acdb` default CKV enabled Dolby DAP (`0x4615`, `MID 0x100108db`) Volume Leveler (`0x1073c`/`0x1073d`), Media Intelligence dynamic steering (`0x108e5`..`0x108e8`), and Dialogue Enhancer (`0x10738`), causing automatic volume pumping when HAL applied pre-DAP attenuation. `scripts/sheng_stock_audio.py` now overrides those 7 four-byte PIDs from `1` to `0` while keeping DAP enable (`0x10904=1`), static speaker tuning, 4-channel 24-bit TDM, and 6-amplifier CS35L43 Halo Protection. Deployed on `boot_b` (`macOS 27.3 / 26C5035r`, UUID `[redacted]`); user confirmed automatic volume pumping is resolved.
+- **av4 (volume curve)**: Preserves all 7 DAP stability overrides and starts coarse step 1 at `-51.0 dB` (previous step 5), rising smoothly to `0.0 dB` (`-51, -48.5, -46, -43.5, -40.5, -37.5, -34.5, -31, -27.5, -24, -20, -16, -12, -8, -4, 0 dB`, with exact mute at step 0 and `-72..-51 dB` fine range below step 1). Deployed on `boot_b` (UUID `[redacted]`); live HAL binary hash matches the new build and desktop/audio services are running. Subjective listening across steps 1..16 remains pending user confirmation.
 
 ## Source and packaging boundary
 
@@ -62,7 +62,7 @@ DAX gain units. DAP level-dependent acoustic behavior still needs listening
 at safe levels after deployment. The user authorized one official incremental av2 release and boot_b-only deployment on 2026-11-30. The private audit evidence is inputs/logs/av2-volume-stability/AUDIT.md, including all 150 positive Android fine indices and explicit physical-key uncertainty.
 
 The au6 sample at 23:37 Asia/Shanghai identifies boot UUID
-A4D55881-933F-4C81-8B75-199E0FED0C0F, Ready without Running, no first fault,
+[redacted], Ready without Running, no first fault,
 zero late periods, scalar 0.125 and 103977 HAL writes. The previous av1 sample
 had Running and 7745280 completed frames; the later sample froze at 7985760,
 exactly 5.01 seconds later on the PCM timeline. HAL writes and its written
