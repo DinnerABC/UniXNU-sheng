@@ -3,7 +3,7 @@
  * Adapted from Baldur for Xiaomi Pad 6S Pro (sheng, SM8550)
  * Hexagon HTP v73 CDSP FastRPC Wire Engine & Carveout Validator.
  */
-#include "BaldurCdspProto.h"
+#include "QcomCdspProto.h"
 
 static uint32_t
 align4k(uint32_t v)

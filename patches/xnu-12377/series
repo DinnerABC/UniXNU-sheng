@@ -27,4 +27,4 @@ sheng-psci-idle.patch
 sheng-cpu-sched-ccidx.patch
 sheng-tmp-dyld-initial-page-workaround.patch
 sheng-edge-front-main.patch
-sheng-baldur-ane-scratch.patch
+sheng-native-ane-scratch.patch

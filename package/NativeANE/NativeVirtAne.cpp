@@ -6,7 +6,7 @@
  * to userspace baldur-aned -> Hexagon HTP v81 NPU / Adreno 840 Metal fallback.
  *
  * Opt-in via boot-arg `baldur-ane=1` or `sysctl -w hw.baldur_ane_enable=1`.
- * Deferred MetaClass constructor (__GLOBAL__sub_I_BaldurVirtAne.cpp); zero
+ * Deferred MetaClass constructor (__GLOBAL__sub_I_NativeVirtAne.cpp); zero
  * allocations or threads when disabled; rejects WindowServer synchronous calls.
  */
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -34,7 +34,7 @@
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 
-#include "BaldurVirtAne.h"
+#include "NativeVirtAne.h"
 
 extern "C" {
 extern IOReturn (*baldur_ane_scratch_call)(IOUserClient *, IOExternalMethodArguments *);
@@ -48,7 +48,7 @@ kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 extern kmod_info_t g_kernel_kmod_info;
 
 extern "C" void baldur_ane_meta_init(void)
-    __asm__("__GLOBAL__sub_I_BaldurVirtAne.cpp");
+    __asm__("__GLOBAL__sub_I_NativeVirtAne.cpp");
 
 class AppleVirtIONeuralEngineDevice;
 class AppleVirtIONeuralEngineDeviceUserClient;
@@ -1730,6 +1730,7 @@ publishAne()
     device->setProperty("IOProviderClass", "IOResources");
     device->setProperty("IOMatchCategory", BALDUR_ANE_SERVICE);
     device->setProperty("IOUserClientClass", "AppleVirtIONeuralEngineDeviceUserClient");
+    device->setProperty("NativeANEABI", 3ULL, 32U);
     device->setProperty("BaldurANEABI", 3ULL, 32U);
 
     if (!device->attach(resources)) {
@@ -1878,6 +1879,26 @@ aneStatusRead SYSCTL_HANDLER_ARGS
     return SYSCTL_OUT(req, buf, static_cast<size_t>(n) + 1U);
 }
 
+SYSCTL_PROC(_hw, OID_AUTO, native_ane_enable,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, aneEnableCtl, "I",
+    "Enable Native virtual Apple Neural Engine (AppleVirtIONeuralEngineDevice)");
+
+SYSCTL_PROC(_hw, OID_AUTO, native_ane_timeout_ms,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, aneTimeoutCtl, "I",
+    "Native virtual ANE request timeout in milliseconds (50..60000)");
+
+SYSCTL_UINT(_hw, OID_AUTO, native_ane_scratch_pool, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &gPoolEnabled, 0, "Remap cleared private ANE scratch after native release");
+SYSCTL_UINT(_hw, OID_AUTO, native_ane_scratch_depth, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &gScratchDepth, 0, "Maximum ANE scratch allocations while waiting (0..4)");
+
+SYSCTL_PROC(_hw, OID_AUTO, native_ane_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, aneStatusRead, "A",
+    "Native virtual Apple Neural Engine status and counters");
+
 SYSCTL_PROC(_hw, OID_AUTO, baldur_ane_enable,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, aneEnableCtl, "I",
@@ -1902,7 +1923,9 @@ extern "C" void
 baldur_ane_start(void)
 {
     unsigned enabled = 0U;
-    (void)PE_parse_boot_argn("baldur-ane", &enabled, sizeof(enabled));
+    if (!PE_parse_boot_argn("native-ane", &enabled, sizeof(enabled))) {
+        (void)PE_parse_boot_argn("baldur-ane", &enabled, sizeof(enabled));
+    }
     __atomic_store_n(&gBootstrapReady, 1U, __ATOMIC_RELEASE);
     if (enabled == 1U) {
         const int rc = setAneEnabled(1);

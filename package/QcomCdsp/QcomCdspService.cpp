@@ -12,12 +12,12 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 
-#include "BaldurCdsp.h"
-#include "BaldurCdspAbi.h"
+#include "QcomCdsp.h"
+#include "QcomCdspAbi.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void baldur_cdsp_meta_init(void)
-    __asm__("__GLOBAL__sub_I_BaldurCdspService.cpp");
+    __asm__("__GLOBAL__sub_I_QcomCdspService.cpp");
 
 class BaldurCdsp : public IOService {
 	OSDeclareDefaultStructors(BaldurCdsp)

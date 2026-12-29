@@ -10,7 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "BaldurCdspAbi.h"
+#include "QcomCdspAbi.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -19,7 +19,7 @@ extern "C" {
 void baldur_cdsp_start(void);
 int  baldur_cdsp_ready(void);
 
-/* Internal bridge between BaldurCdspPas.cpp and BaldurCdspService.cpp */
+/* Internal bridge between QcomCdspPas.cpp and QcomCdspService.cpp */
 bool baldur_cdsp_service_publish(void);
 int  baldur_cdsp_get_status(struct baldur_cdsp_status_out *out);
 void *baldur_cdsp_session_open(void);

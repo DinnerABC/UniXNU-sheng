@@ -4,7 +4,7 @@
  * Dynamic Apps-SMMU Stage-1 4 KiB IOVA allocator & page-table manager for
  * Hexagon CDSP compute-cb buffers in [0x60080000, 0xE0000000).
  */
-#include "BaldurCdspMmu.h"
+#include "QcomCdspMmu.h"
 
 #include <string.h>
 
