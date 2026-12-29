@@ -1160,8 +1160,220 @@ int setupCdspSmmu(CdspRuntime *rt)
 
 /* --- Synchronous FastRPC exchange over GLINK --- */
 
-static uint32_t gCdspSpinUs = 400U;
+static uint32_t gCdspSpinUs = 800U;
 static constexpr uint32_t kCdspSpinUsMax = 2000U;
+
+/* Kernel-direct NativeAnePlan v1 -> QcomHtp op ABI (matches hexagon-hvx). */
+constexpr uint32_t kDirectPlanMagic   = 0x454E414EU; /* "NANE" */
+constexpr uint32_t kDirectPlanVersion = 1U;
+constexpr uint32_t kDirectInputUnused = UINT32_MAX;
+constexpr uint32_t kDirectHtpMaxOps   = 64U;
+constexpr uint32_t kDirectHtpExecSc   = 0x03030100U;
+constexpr uint32_t kDirectHtpOutRef   = 0x80000000U;
+
+enum : uint32_t {
+	kDirectOpLayernorm = 9U,
+	kDirectOpRmsnorm   = 10U,
+	kDirectOpSoftmax   = 11U,
+	kDirectOpSilu      = 12U,
+	kDirectOpGelu      = 13U,
+	kDirectOpRelu      = 14U,
+	kDirectOpAdd       = 15U,
+	kDirectOpMul       = 16U,
+};
+
+struct DirectPlanHeaderV1 {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t header_size;
+	uint32_t total_size;
+	uint32_t target_id;
+	uint32_t flags;
+	uint32_t op_count;
+	uint32_t tensor_count;
+	uint32_t ops_offset;
+	uint32_t tensors_offset;
+	uint32_t weights_offset;
+	uint32_t weights_size;
+	uint32_t scratch_size;
+	uint8_t  content_hash[32];
+};
+
+struct DirectTensorV1 {
+	uint32_t dtype;
+	uint32_t rank;
+	uint32_t dims[4];
+	uint32_t byte_offset;
+	uint32_t byte_size;
+	uint32_t storage_kind;
+};
+
+struct DirectOpV1 {
+	uint32_t opcode;
+	uint32_t flags;
+	uint32_t input[4];
+	uint32_t output;
+	uint32_t attr_offset;
+	uint32_t attr_size;
+};
+
+struct DirectHtpOp {
+	uint32_t op, x, w, y, m, n, k, ih, iw, r, s, t, p;
+	float    a;
+};
+
+static_assert(sizeof(DirectPlanHeaderV1) == 84U, "NativeAnePlan header ABI");
+static_assert(sizeof(DirectTensorV1) == 36U, "NativeAnePlan tensor ABI");
+static_assert(sizeof(DirectOpV1) == 36U, "NativeAnePlan op ABI");
+static_assert(sizeof(DirectHtpOp) == 56U, "QcomHtp Op ABI");
+
+bool directOpcodeSupported(uint32_t op)
+{
+	switch (op) {
+	case kDirectOpAdd:
+	case kDirectOpMul:
+	case kDirectOpRelu:
+	case kDirectOpLayernorm:
+	case kDirectOpRmsnorm:
+	case kDirectOpSoftmax:
+	case kDirectOpSilu:
+	case kDirectOpGelu:
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool directRangeOk(uint32_t off, uint32_t sz, uint32_t limit)
+{
+	return off <= limit && sz <= limit - off;
+}
+
+bool directTableOk(uint32_t off, uint32_t cnt, size_t entrySz, uint32_t limit)
+{
+	return off <= limit && entrySz != 0U && cnt <= (limit - off) / entrySz;
+}
+
+int lowerDirectPlanV1(const void *planBuf, size_t planLen, uint32_t targetArch,
+                      DirectHtpOp *opsOut, uint32_t maxOps,
+                      uint32_t *opCountOut, uint32_t *opsBytesOut)
+{
+	if (!planBuf || !opsOut || !opCountOut || !opsBytesOut ||
+	    maxOps == 0U || maxOps > kDirectHtpMaxOps ||
+	    planLen < sizeof(DirectPlanHeaderV1)) {
+		return -EINVAL;
+	}
+	const auto *base = static_cast<const uint8_t *>(planBuf);
+	DirectPlanHeaderV1 hdr = {};
+	memcpy(&hdr, base, sizeof(hdr));
+	if (hdr.magic != kDirectPlanMagic || hdr.version != kDirectPlanVersion ||
+	    hdr.header_size != sizeof(hdr) || hdr.total_size < hdr.header_size ||
+	    hdr.total_size > planLen) {
+		return -EINVAL;
+	}
+	if (!directTableOk(hdr.ops_offset, hdr.op_count, sizeof(DirectOpV1), hdr.total_size) ||
+	    !directTableOk(hdr.tensors_offset, hdr.tensor_count, sizeof(DirectTensorV1), hdr.total_size) ||
+	    !directRangeOk(hdr.weights_offset, hdr.weights_size, hdr.total_size)) {
+		return -EINVAL;
+	}
+	if (hdr.op_count == 0U || hdr.op_count > maxOps) return -EINVAL;
+	if (targetArch != 0U && hdr.target_id != targetArch) return -ENOTSUP;
+
+	uint32_t outputs[kDirectHtpMaxOps] = {};
+	uint32_t outOffsets[kDirectHtpMaxOps] = {};
+	uint64_t curOffset = 0ULL;
+	memset(opsOut, 0, static_cast<size_t>(hdr.op_count) * sizeof(DirectHtpOp));
+
+	for (uint32_t i = 0U; i < hdr.op_count; ++i) {
+		DirectOpV1 src = {};
+		DirectTensorV1 out = {};
+		memcpy(&src, base + hdr.ops_offset + static_cast<size_t>(i) * sizeof(src), sizeof(src));
+		if (!directOpcodeSupported(src.opcode)) return -ENOTSUP;
+		if (src.output >= hdr.tensor_count ||
+		    !directRangeOk(src.attr_offset, src.attr_size, hdr.total_size)) {
+			return -EINVAL;
+		}
+		for (uint32_t k = 0U; k < 4U; ++k) {
+			if (src.input[k] != kDirectInputUnused && src.input[k] >= hdr.tensor_count) {
+				return -EINVAL;
+			}
+		}
+		memcpy(&out, base + hdr.tensors_offset + static_cast<size_t>(src.output) * sizeof(out), sizeof(out));
+		if (out.rank > 4U || out.byte_size == 0U || out.dims[0] == 0U) return -EINVAL;
+		if (curOffset >= kDirectHtpOutRef || out.byte_size > kDirectHtpOutRef - curOffset) {
+			return -EOVERFLOW;
+		}
+
+		DirectHtpOp &dst = opsOut[i];
+		dst.op = src.opcode;
+		dst.m  = 1U;
+		dst.n  = 1U;
+		dst.k  = out.dims[0];
+		dst.y  = static_cast<uint32_t>(curOffset);
+		if (src.input[0] != kDirectInputUnused) {
+			for (uint32_t j = i; j != 0U; --j) {
+				const uint32_t prev = j - 1U;
+				if (src.input[0] == outputs[prev]) {
+					dst.x = kDirectHtpOutRef | outOffsets[prev];
+					break;
+				}
+			}
+		}
+		outputs[i] = src.output;
+		outOffsets[i] = static_cast<uint32_t>(curOffset);
+		curOffset += out.byte_size;
+	}
+
+	*opCountOut  = hdr.op_count;
+	*opsBytesOut = hdr.op_count * static_cast<uint32_t>(sizeof(DirectHtpOp));
+	return 0;
+}
+
+int smokeVerifyFusedPlan(uint32_t targetArch, uint32_t *opCountOut, uint32_t *opsBytesOut)
+{
+	struct FusedPlan {
+		DirectPlanHeaderV1 hdr;
+		DirectTensorV1     tensors[6]; /* x, w, y0, y1, y2, y3 */
+		DirectOpV1         ops[4];     /* ADD -> RELU -> MUL -> RELU */
+	} p = {};
+	constexpr uint32_t kElems = 4096U;
+	constexpr uint32_t kBytes = kElems * 2U;
+	p.hdr.magic          = kDirectPlanMagic;
+	p.hdr.version        = kDirectPlanVersion;
+	p.hdr.header_size    = static_cast<uint32_t>(sizeof(p.hdr));
+	p.hdr.total_size     = static_cast<uint32_t>(sizeof(p));
+	p.hdr.target_id      = targetArch;
+	p.hdr.op_count       = 4U;
+	p.hdr.tensor_count   = 6U;
+	p.hdr.tensors_offset = static_cast<uint32_t>(offsetof(FusedPlan, tensors));
+	p.hdr.ops_offset     = static_cast<uint32_t>(offsetof(FusedPlan, ops));
+	for (uint32_t i = 0U; i < 6U; ++i) {
+		p.tensors[i].rank      = 1U;
+		p.tensors[i].dims[0]   = kElems;
+		p.tensors[i].byte_size = kBytes;
+	}
+	const uint32_t opcodes[4] = { kDirectOpAdd, kDirectOpRelu, kDirectOpMul, kDirectOpRelu };
+	for (uint32_t i = 0U; i < 4U; ++i) {
+		p.ops[i].opcode   = opcodes[i];
+		p.ops[i].input[0] = (i == 0U) ? 0U : (1U + i);
+		p.ops[i].input[1] = 1U;
+		p.ops[i].input[2] = kDirectInputUnused;
+		p.ops[i].input[3] = kDirectInputUnused;
+		p.ops[i].output   = 2U + i;
+	}
+	DirectHtpOp lowered[4] = {};
+	uint32_t opCount = 0U, opsBytes = 0U;
+	const int rc = lowerDirectPlanV1(&p, sizeof(p), targetArch, lowered, 4U, &opCount, &opsBytes);
+	if (rc != 0 || opCount != 4U || opsBytes != 4U * sizeof(DirectHtpOp) ||
+	    lowered[1].x != (kDirectHtpOutRef | 0U) ||
+	    lowered[2].x != (kDirectHtpOutRef | kBytes) ||
+	    lowered[3].x != (kDirectHtpOutRef | (2U * kBytes))) {
+		return rc ? rc : -EPROTO;
+	}
+	if (opCountOut) *opCountOut = opCount;
+	if (opsBytesOut) *opsBytesOut = opsBytes;
+	return 0;
+}
 
 int cdspInvokeRaw(CdspRuntime *rt, uint32_t pd, int32_t clientId,
                   uint32_t handle, uint32_t sc,
@@ -1717,9 +1929,9 @@ cdsp_direct_smoke_ctl SYSCTL_HANDLER_ARGS
 		rc = baldur_cdsp_session_get_dsp_info(sess, &info);
 		t1 = mach_absolute_time();
 		absolutetime_to_nanoseconds(t1 - t0, &ns);
-		if (rc == 0 && info.dsp_retval == 0 && info.count >= 4U) {
-			arch = info.attrs[0];
-			hvx  = info.attrs[1];
+		if (rc == 0 && info.dsp_retval == 0 && info.count >= 8U) {
+			arch = info.attrs[6];
+			hvx  = info.attrs[3];
 		} else if (rc == 0) {
 			rc = info.dsp_retval ? info.dsp_retval : -EIO;
 		}
@@ -1741,18 +1953,21 @@ cdsp_direct_smoke_ctl SYSCTL_HANDLER_ARGS
 	}
 	baldur_cdsp_session_close(sess);
 
+	uint32_t planOps = 0U, planBytes = 0U;
+	const int planRc = smokeVerifyFusedPlan(arch ? arch : 73U, &planOps, &planBytes);
 	const unsigned long long rtt_us = static_cast<unsigned long long>(ns / 1000ULL);
-	if (rc == 0 && dmaOk) {
+	if (rc == 0 && dmaOk && planRc == 0) {
 		__atomic_store_n(&gDirectSmokeResult, 1, __ATOMIC_RELAXED);
 		snprintf(gDirectSmokeText, sizeof(gDirectSmokeText),
-		         "PASS pd=0 arch=0x%x hvx128=%u dma_iova=0x%x rtt_us=%llu",
-		         arch, hvx, dma.iova, rtt_us);
+		         "PASS pd=0 arch=0x%x hvx128=%u dma_iova=0x%x rtt_us=%llu plan_ops=%u(%uB)",
+		         arch, hvx, dma.iova, rtt_us, planOps, planBytes);
 		baldur_boot_log("QCOM-CDSP: direct_smoke %s\n", gDirectSmokeText);
 	} else {
-		const int failRc = rc ? rc : -EIO;
+		const int failRc = rc ? rc : (planRc ? planRc : -EIO);
 		__atomic_store_n(&gDirectSmokeResult, failRc, __ATOMIC_RELAXED);
 		snprintf(gDirectSmokeText, sizeof(gDirectSmokeText),
-		         "FAIL rc=%d dma_ok=%d rtt_us=%llu", failRc, dmaOk ? 1 : 0, rtt_us);
+		         "FAIL rc=%d dma_ok=%d plan_rc=%d rtt_us=%llu",
+		         failRc, dmaOk ? 1 : 0, planRc, rtt_us);
 		baldur_boot_log("QCOM-CDSP: direct_smoke %s\n", gDirectSmokeText);
 	}
 	return 0;
@@ -1778,7 +1993,7 @@ SYSCTL_PROC(_hw, OID_AUTO, qcom_cdsp_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
     NULL, 0, cdsp_probe_ctl, "I", "Write 1 to cold-boot Qualcomm Hexagon HTP CDSP/NPU");
 
 SYSCTL_PROC(_hw, OID_AUTO, qcom_cdsp_spin_us, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, cdsp_spin_us_ctl, "I", "Bounded FastRPC invoke spin-poll window in us (0..2000, default 400)");
+    NULL, 0, cdsp_spin_us_ctl, "I", "Bounded FastRPC invoke spin-poll window in us (0..2000, default 800)");
 
 SYSCTL_PROC(_hw, OID_AUTO, qcom_cdsp_direct_smoke, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, cdsp_direct_smoke_ctl, "I", "Write 1 to run kernel-direct CDSP FastRPC + DMA smoke test");
@@ -2287,6 +2502,39 @@ baldur_cdsp_session_invoke_kargs(void *sess, uint32_t handle, uint32_t sc,
 		}
 	}
 	return cdspInvokeRaw(rt, s->pd, s->clientId, handle, sc, args, nbufs, timeout_ms, dsp_rv);
+}
+
+extern "C" int
+baldur_cdsp_direct_run_plan_dma(void *sess, uint32_t skel_handle, uint32_t target_arch,
+                                const void *plan_buf, size_t plan_len,
+                                uint32_t in0_iova, uint32_t in0_len,
+                                uint32_t in1_iova, uint32_t in1_len,
+                                uint32_t out_iova, uint32_t out_len,
+                                uint32_t timeout_ms, int32_t *dsp_rv)
+{
+	if (!sess || !plan_buf || in0_iova == 0U || in0_len == 0U ||
+	    in1_iova == 0U || in1_len == 0U || out_iova == 0U || out_len == 0U) {
+		return -EINVAL;
+	}
+	constexpr size_t kMaxOpsBytes = static_cast<size_t>(kDirectHtpMaxOps) * sizeof(DirectHtpOp);
+	auto *ops = static_cast<DirectHtpOp *>(IOMallocData(kMaxOpsBytes));
+	if (!ops) return -ENOMEM;
+
+	uint32_t opCount = 0U, opsBytes = 0U;
+	int rc = lowerDirectPlanV1(plan_buf, plan_len, target_arch,
+	                           ops, kDirectHtpMaxOps, &opCount, &opsBytes);
+	if (rc == 0) {
+		struct baldur_cdsp_karg args[4] = {
+			{ ops,     opsBytes, false, 0U,       0U      },
+			{ nullptr, in0_len,  true,  in0_iova, in0_len },
+			{ nullptr, in1_len,  true,  in1_iova, in1_len },
+			{ nullptr, out_len,  true,  out_iova, out_len },
+		};
+		rc = baldur_cdsp_session_invoke_kargs(sess, skel_handle, kDirectHtpExecSc,
+		                                      args, 4U, timeout_ms, dsp_rv);
+	}
+	IOFreeData(ops, kMaxOpsBytes);
+	return rc;
 }
 
 extern "C" int
