@@ -1160,6 +1160,9 @@ int setupCdspSmmu(CdspRuntime *rt)
 
 /* --- Synchronous FastRPC exchange over GLINK --- */
 
+static uint32_t gCdspSpinUs = 400U;
+static constexpr uint32_t kCdspSpinUsMax = 2000U;
+
 int cdspInvokeRaw(CdspRuntime *rt, uint32_t pd, int32_t clientId,
                   uint32_t handle, uint32_t sc,
                   struct baldur_cdsp_karg *args, uint32_t nbufs,
@@ -1222,20 +1225,23 @@ int cdspInvokeRaw(CdspRuntime *rt, uint32_t pd, int32_t clientId,
 
 	wakeWorker(rt, kEvSend);
 
-	/* Short bounded spin-poll avoids XNU thread sleep/wakeup for fast HVX ops. */
+	/* Short bounded spin-poll avoids XNU thread sleep/wakeup for fast HVX ops.
+	 * Runtime-tunable via sysctl hw.qcom_cdsp_spin_us (0..2000 us, 0 = sleep). */
 	uint64_t dl = 0ULL;
 	clock_interval_to_deadline(timeoutMs, NSEC_PER_MSEC, &dl);
-	uint64_t spinDl = 0ULL;
-	clock_interval_to_deadline(120U, NSEC_PER_USEC, &spinDl);
-	if (spinDl > dl) spinDl = dl;
-
 	auto &resp = rt->resp[slot];
 	auto *poll = reinterpret_cast<uint32_t *>(rt->arenaVa + 40U * nbufs + 384U);
-	while (mach_absolute_time() < spinDl) {
-		if (__atomic_load_n(&resp.done, __ATOMIC_ACQUIRE)) break;
-		if (__atomic_load_n(&resp.rsp.is_early_wakeup, __ATOMIC_ACQUIRE) &&
-		    __atomic_load_n(poll, __ATOMIC_ACQUIRE) == 0xABBCCDDEU) break;
-		__asm__ volatile("yield" ::: "memory");
+	const uint32_t spinUs = __atomic_load_n(&gCdspSpinUs, __ATOMIC_RELAXED);
+	if (spinUs > 0U) {
+		uint64_t spinDl = 0ULL;
+		clock_interval_to_deadline(spinUs, NSEC_PER_USEC, &spinDl);
+		if (spinDl > dl) spinDl = dl;
+		while (mach_absolute_time() < spinDl) {
+			if (__atomic_load_n(&resp.done, __ATOMIC_ACQUIRE)) break;
+			if (__atomic_load_n(&resp.rsp.is_early_wakeup, __ATOMIC_ACQUIRE) &&
+			    __atomic_load_n(poll, __ATOMIC_ACQUIRE) == 0xABBCCDDEU) break;
+			__asm__ volatile("yield" ::: "memory");
+		}
 	}
 
 	bool got = false;
@@ -1659,11 +1665,27 @@ cdsp_probe_ctl SYSCTL_HANDLER_ARGS
 	return EINVAL;
 }
 
+static int
+cdsp_spin_us_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)arg1; (void)arg2;
+	int val = static_cast<int>(__atomic_load_n(&gCdspSpinUs, __ATOMIC_RELAXED));
+	if (req->newptr && req->newlen != sizeof(val)) return EINVAL;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr) return err;
+	if (val < 0 || static_cast<uint32_t>(val) > kCdspSpinUsMax) return EINVAL;
+	__atomic_store_n(&gCdspSpinUs, static_cast<uint32_t>(val), __ATOMIC_RELAXED);
+	return 0;
+}
+
 SYSCTL_PROC(_hw, OID_AUTO, qcom_cdsp_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, cdsp_status_read, "A", "Qualcomm Hexagon HTP CDSP/NPU PAS, SMMU & FastRPC status");
 
 SYSCTL_PROC(_hw, OID_AUTO, qcom_cdsp_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, cdsp_probe_ctl, "I", "Write 1 to cold-boot Qualcomm Hexagon HTP CDSP/NPU");
+
+SYSCTL_PROC(_hw, OID_AUTO, qcom_cdsp_spin_us, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, cdsp_spin_us_ctl, "I", "Bounded FastRPC invoke spin-poll window in us (0..2000, default 400)");
 
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cdsp_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, cdsp_status_read, "A", "SM8550 Hexagon HTP v73 CDSP/NPU PAS, SMMU & FastRPC status");
