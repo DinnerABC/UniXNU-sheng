@@ -393,16 +393,12 @@ static bool chargeBurst(uint64_t &start, uint64_t ms, bool input) {
 }
 static uint32_t chargeInteractiveCap(uint32_t base, uint32_t tier, bool burst,
                                      bool allowed, const ShengThermalBoostSnapshot &s) {
-    if (!base || !allowed || tier < 3 || tier > 15 || s.over_any ||
+    if (!base || !burst || !allowed || tier < 11 || tier > 15 || s.over_any ||
         s.gpu_mc <= 0 || s.gpu_mc >= 85000 || s.mem_mc <= 0 || s.mem_mc >= 90000)
         return base;
     for (unsigned i = 0; i < 3; ++i)
         if (s.cpu_mc[i] <= 0 || s.cpu_mc[i] >= 90000 || s.lmh_pending[i] == 1u) return base;
-    if (tier <= 6) return burst ? 100u : 95u;
-    if (tier <= 8) return burst ? 95u : 90u;
-    if (tier <= 11) return burst ? 90u : 85u;
-    if (tier <= 13) return burst ? 85u : 80u;
-    return burst ? 80u : 75u;
+    return base >= 95u ? 100u : base + 5u;
 }
 struct CpuSnapshot {
     uint64_t sequence, sampleNs, intervalNs;

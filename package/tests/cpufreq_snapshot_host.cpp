@@ -706,23 +706,28 @@ static int chargeCapTest() {
     CHECK(chargeBurst(start, 699, true) && !chargeBurst(start, 700, true));
     CHECK(!chargeBurst(start, 1299, true) && chargeBurst(start, 1300, true));
     CHECK(!chargeBurst(start, 1310, false));
-    const unsigned normal[] = {0,0,0,95,95,95,95,90,90,85,85,85,80,80,75,75};
-    for (unsigned t=3; t<=15; ++t) {
-        unsigned base = t<7 ? 92 : t==7 ? 85 : t==8 ? 80 : 75;
-        CHECK(chargeInteractiveCap(base,t,false,true,snap)==normal[t]);
-        CHECK(chargeInteractiveCap(base,t,true,true,snap)==normal[t]+5);
+    for (unsigned t=0; t<=15u; ++t) {
+        const unsigned base = t<11u ? 0u : t<13u ? 95u : t==13u ? 90u : t==14u ? 85u : 80u;
+        const unsigned boosted = !base ? 0u : base>=95u ? 100u : base+5u;
+        CHECK(chargeInteractiveCap(base,t,false,true,snap)==base);
+        CHECK(chargeInteractiveCap(base,t,true,true,snap)==boosted);
         CHECK(chargeInteractiveCap(base,t,true,false,snap)==base);
+        CHECK(chargeInteractiveCap(0u,t,false,false,snap)==0u);
+        CHECK(chargeInteractiveCap(0u,t,false,true,snap)==0u);
+        CHECK(chargeInteractiveCap(0u,t,true,false,snap)==0u);
+        CHECK(chargeInteractiveCap(0u,t,true,true,snap)==0u);
     }
-    CHECK(chargeInteractiveCap(75,0,true,true,snap)==75 && chargeInteractiveCap(75,16,true,true,snap)==75);
-    CHECK(!chargeInteractiveCap(0,9,true,true,snap));
+    CHECK(chargeInteractiveCap(95u,0u,true,true,snap)==95u);
+    CHECK(chargeInteractiveCap(95u,16u,true,true,snap)==95u);
+    CHECK(chargeInteractiveCap(95u,11u,true,true,snap)==100u);
     snap.cpu_mc[2]=90000;
-    CHECK(chargeInteractiveCap(75,9,true,true,snap)==75);
+    CHECK(chargeInteractiveCap(95u,11u,true,true,snap)==95u);
     snap.cpu_mc[2]=80000; snap.gpu_mc=85000;
-    CHECK(chargeInteractiveCap(75,9,true,true,snap)==75);
+    CHECK(chargeInteractiveCap(95u,11u,true,true,snap)==95u);
     snap.gpu_mc=60000; snap.mem_mc=kThermalNone;
-    CHECK(chargeInteractiveCap(75,9,true,true,snap)==75);
+    CHECK(chargeInteractiveCap(95u,11u,true,true,snap)==95u);
     snap.mem_mc=50000; snap.lmh_pending[2]=1;
-    CHECK(chargeInteractiveCap(75,9,true,true,snap)==75);
+    CHECK(chargeInteractiveCap(95u,11u,true,true,snap)==95u);
     CHECK(!chargeCpuPct(sample, 99, false) && !chargeCpuPct(sample, 6100, false));
     CHECK(!chargeCpuPct(sample, 101, true) && !chargeCpuPct(0, 101, false));
     initWindows();
