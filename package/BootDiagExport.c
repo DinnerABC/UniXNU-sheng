@@ -674,6 +674,7 @@ extern int sheng_cpufreq_boost_ms_control(int set, int value) __attribute__((wea
 extern int sheng_cpufreq_frame_ms_control(int set, int value) __attribute__((weak_import));
 extern int sheng_cpufreq_launch_ms_control(int set, int value) __attribute__((weak_import));
 extern int sheng_cpufreq_idle_render_gate_control(int set, int value) __attribute__((weak_import));
+extern int sheng_cpufreq_frame_floor_gate_control(int set, int value) __attribute__((weak_import));
 extern int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));
 extern int native_ufs_ah8_control(int set, int value) __attribute__((weak_import));
 extern volatile uint32_t native_ufs_readv_enabled __attribute__((weak_import));
@@ -848,6 +849,22 @@ static const char d_cpufreq_idle_render_gate[] BDE_DC =
     "Use real render work for idle CPU/L3 gates (0=raw render lease, 1=render work; default 1)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_idle_render_gate, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_cpufreq_idle_render_gate, "I", d_cpufreq_idle_render_gate);
+
+static int unixnu_cpufreq_frame_floor_gate SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_cpufreq_frame_floor_gate_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_cpufreq_frame_floor_gate_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_cpufreq_frame_floor_gate_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_cpufreq_frame_floor_gate[] BDE_DC =
+    "Gate CPU frame floor on panel-on render work or interaction (0=any GPU submit, 1=gated; default 0)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_frame_floor_gate, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_cpufreq_frame_floor_gate, "I", d_cpufreq_frame_floor_gate);
 
 static int unixnu_cpufreq_bright_idle_park SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
