@@ -2771,6 +2771,42 @@ static int brightIdleL3Test() {
     CHECK(sheng_cpufreq_idle_render_gate_control(0, 0) == 0);
     CHECK(sheng_cpufreq_idle_render_gate_control(1, 2) == -2 && !gIdleRenderGate);
     CHECK(sheng_cpufreq_idle_render_gate_control(1, 1) == 0 && gIdleRenderGate);
+    {
+        const uint64_t hold = SHENG_CPUFREQ_BRIGHT_PARK_HOLD_NS;
+        CHECK(hold == UINT64_C(2000000000));
+        CHECK(sheng_cpufreq_bright_idle_rec_mask(0u, 1u, hold, 0u, 0, 1) == 0xffu);
+        CHECK(sheng_cpufreq_bright_idle_rec_mask(1u, 0u, hold, 0u, 0, 1) == 0xffu);
+        CHECK(sheng_cpufreq_bright_idle_rec_mask(1u, 1u, hold, 1u, 0, 1) == 0xffu);
+        CHECK(sheng_cpufreq_bright_idle_rec_mask(1u, 1u, hold, 0u, 1, 1) == 0xffu);
+        CHECK(sheng_cpufreq_bright_idle_rec_mask(1u, 1u, hold, 0u, 0, 0) == 0xffu);
+        CHECK(sheng_cpufreq_bright_idle_rec_mask(1u, 1u, hold - 1u, 0u, 0, 1) == 0xffu);
+        CHECK(sheng_cpufreq_bright_idle_rec_mask(1u, 1u, hold, 0u, 0, 1) == 0x07u);
+        CHECK(sheng_cpufreq_bright_idle_rec_mask(1u, 1u, hold + 1u, 0u, 0, 1) == 0x07u);
+    }
+    CHECK(sheng_cpufreq_bright_idle_park_control(0, 0) == 0);
+    CHECK(sheng_cpufreq_bright_idle_park_control(1, 1) == 0);
+    CHECK(sheng_cpufreq_bright_idle_park_control(0, 0) == 1);
+    CHECK(sheng_cpufreq_bright_idle_park_control(1, 2) == -2);
+    CHECK(sheng_cpufreq_bright_idle_park_control(0, 0) == 1);
+    CHECK(sheng_cpufreq_bright_idle_park_control(1, 0) == 0);
+    CHECK(sheng_cpufreq_bright_idle_park_control(0, 0) == 0);
+    setup(-1);
+    sheng_bright_save = 1u;
+    CHECK(sheng_cpufreq_bright_idle_park_control(1, 1) == 0);
+    gBusySchedule.assign(232, {40, 40, 40, 40, 40, 40, 40, 40});
+    gSleepCalls = 0;
+    uint32_t parkedMaskBeforeHid = 0;
+    gOnSleepStep = [&](size_t step) {
+        if (step == 230) parkedMaskBeforeHid = gLastRecCoreMask.load();
+        if (step >= 230) native_hid_input_events[6] = native_hid_input_events[6] + 1;
+    };
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    gOnSleepStep = nullptr;
+    CHECK(parkedMaskBeforeHid == 0x07u);
+    CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_ALL);
+    CHECK(lineFor(snapshot(), "version=").find("rec_mask=0xff ") != std::string::npos);
+    CHECK(sheng_cpufreq_bright_idle_park_control(1, 0) == 0);
     char stats[SHENG_CPUFREQ_SNAPSHOT_TEXT];
     const size_t statsLen = sheng_cpufreq_stats_text(stats, sizeof stats);
     CHECK(statsLen > 0 && statsLen < sizeof stats);

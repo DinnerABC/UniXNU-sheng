@@ -334,6 +334,7 @@ bool gEShedEnabled = true;
 unsigned gGoldShedMode = 1u;
 bool gD2ShedTurbo = false;
 uint32_t gIdleRenderGate = 1u;
+uint32_t gBrightIdleParkMode = 0u;
 uint32_t gAppliedRecMask = SHENG_CPU_MASK_ALL;
 volatile uint32_t gAppliedPsciParkedMask = 0u;
 uint32_t gD1LmhCapKHz = 2323200u;
@@ -1026,6 +1027,7 @@ void governorThread(void *, wait_result_t) {
     uint32_t curPsciParkedMask = 0u;
     uint64_t brightQuietNs = 0;
     uint8_t brightBurstCount = 0;
+    uint64_t brightIdleParkNs = 0;
     uint8_t memHiStreak = 0;
     bool brightQuiet = false;
     bool spiParked = false;
@@ -1039,6 +1041,7 @@ void governorThread(void *, wait_result_t) {
                 curPsciParkedMask = 0u;
                 panelOffQuietNs = 0ull;
                 brightQuietNs = 0ull;
+                brightIdleParkNs = 0ull;
                 brightBurstCount = 0u;
                 memHiStreak = 0u;
                 brightQuiet = false;
@@ -1546,7 +1549,19 @@ void governorThread(void *, wait_result_t) {
         const uint32_t panelParkMask = sheng_cpufreq_panel_off_rec_mask(
             parkMode, panelOff ? 1u : 0u, panelOffQuietNs, sleepingNow ? 1 : 0, schedReady ? 1 : 0);
         const bool wantPanelPark = (panelParkMask != SHENG_CPU_MASK_ALL);
-        const uint32_t effectiveRecMask = wantPanelPark ? panelParkMask : wantRecMask;
+        const uint32_t brightParkMode = __atomic_load_n(&gBrightIdleParkMode, __ATOMIC_ACQUIRE);
+        if (brightParkMode != SHENG_CPUFREQ_BRIGHT_PARK_ECORES || !brightQuiet || !brightSave || panelOff) {
+            brightIdleParkNs = 0ull;
+        } else {
+            const uint64_t remain = SHENG_CPUFREQ_BRIGHT_PARK_HOLD_NS - brightIdleParkNs;
+            brightIdleParkNs += ns < remain ? ns : remain;
+        }
+        const uint32_t brightParkMask = sheng_cpufreq_bright_idle_rec_mask(
+            brightParkMode, brightQuiet ? 1u : 0u, brightIdleParkNs,
+            panelOff ? 1u : 0u, sleepingNow ? 1 : 0, schedReady ? 1 : 0);
+        const uint32_t effectiveBaseRecMask =
+            (wantRecMask == SHENG_CPU_MASK_ALL && brightParkMask != SHENG_CPU_MASK_ALL) ? brightParkMask : wantRecMask;
+        const uint32_t effectiveRecMask = wantPanelPark ? panelParkMask : effectiveBaseRecMask;
         const uint32_t wantPsciParkedMask = wantPanelPark ? (SHENG_CPU_MASK_ALL & ~panelParkMask) : 0u;
         if (wantPanelPark) {
             if (!spiParked && &armcpu_spi_park_to_boot) {
@@ -1814,6 +1829,14 @@ extern "C" int sheng_cpufreq_idle_render_gate_control(int set, int value) {
     if (!set) return (int)__atomic_load_n(&gIdleRenderGate, __ATOMIC_ACQUIRE);
     if (value < 0 || value > 1) return -2;
     __atomic_store_n(&gIdleRenderGate, (uint32_t)value, __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" int sheng_cpufreq_bright_idle_park_control(int set, int value) {
+    if (gMode < 4) return -1;
+    if (!set) return (int)__atomic_load_n(&gBrightIdleParkMode, __ATOMIC_ACQUIRE);
+    if (value < 0 || value > 1) return -2;
+    __atomic_store_n(&gBrightIdleParkMode, (uint32_t)value, __ATOMIC_RELEASE);
     return 0;
 }
 

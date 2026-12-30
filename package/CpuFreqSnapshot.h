@@ -88,6 +88,20 @@ static inline uint32_t sheng_cpufreq_effective_e_floor_khz_ex(
     return base_e_floor_khz;
 }
 
+#define SHENG_CPUFREQ_BRIGHT_PARK_OFF 0u
+#define SHENG_CPUFREQ_BRIGHT_PARK_ECORES 1u
+#define SHENG_CPUFREQ_BRIGHT_PARK_HOLD_NS UINT64_C(2000000000)
+
+/* Opt-in scheduler guidance only: all CPUs stay online during bright long idle. */
+static inline uint32_t sheng_cpufreq_bright_idle_rec_mask(
+    uint32_t mode, uint32_t bright_quiet, uint64_t bright_idle_ns,
+    uint32_t panel_off, int sleeping, int sched_ready)
+{
+    return mode == SHENG_CPUFREQ_BRIGHT_PARK_ECORES && bright_quiet &&
+           !panel_off && !sleeping && sched_ready &&
+           bright_idle_ns >= SHENG_CPUFREQ_BRIGHT_PARK_HOLD_NS ? 0x07u : 0xffu;
+}
+
 /* Wave B1 bright-screen quiet tracker: enters quiet after 200 ms of light bright-screen idle
  * (max_busy_pm < 300, sum_busy_pm < 450, no HID boost, no framing, no active GPU render, gpu < 50 pm).
  * Tolerates a single-window spike (< 500 pm) without thrashing; resets immediately on HID/GPU/sustained load. */
