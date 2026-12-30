@@ -550,6 +550,19 @@ static const char d_cpufreq_lut[] __attribute__((unused, section("__DATA_CONST,_
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_lut, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_cpufreq_lut, "S",
             d_cpufreq_lut);
 
+extern size_t sheng_cpufreq_stats_text(char *, size_t) __attribute__((weak_import));
+static int unixnu_cpufreq_stats SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!sheng_cpufreq_stats_text) return ENOTSUP;
+  char text[SHENG_CPUFREQ_SNAPSHOT_TEXT];
+  const size_t length = sheng_cpufreq_stats_text(text, sizeof text);
+  return SYSCTL_OUT(req, text, length);
+}
+static const char d_cpufreq_stats[] __attribute__((unused, section("__DATA_CONST,__const"))) =
+    "CPU governor 10 second vote/state/throttle/ramp and per-CPU busy statistics";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_cpufreq_stats, "A", d_cpufreq_stats);
+
 extern volatile int32_t native_mic_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_mic_capture[8] __attribute__((weak_import));
 extern volatile int32_t native_audio_stats[16] __attribute__((weak_import));

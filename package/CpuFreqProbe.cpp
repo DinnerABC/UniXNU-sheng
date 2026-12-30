@@ -66,6 +66,10 @@ volatile uint32_t native_cpufreq_throttle[9];
 // Mode 4, per domain over the last 10 s: windows whose busiest CPU was at least 90 % busy, those of them voted below the highest level,
 // the running frequency in them as a percentage of the vote
 volatile uint32_t native_cpufreq_ramp[9];
+// Mode 4, per domain over the last 10 s: mean/min/max actual domain state in kHz
+volatile uint32_t native_cpufreq_state[9];
+// Mode 4, per CPU over the last 10 s: mean busy share in per mille
+volatile uint32_t native_cpufreq_cpubusy[8];
 // Mode 4, one record per governor window (8 ms while active, 16 ms idle) while the diagnostic export holds a ring (BootDiagExport.c kernel.cpufreq.bin): the window's end
 // (mach units), per domain the voted and the running frequency (MHz, the domain state register) and the busiest CPU's busy share (per
 // mille), and flags (1 touch boost, 2 frame floor). native_cpufreq_count counts every record; the ring keeps the last CpuFreqRing.
@@ -1006,6 +1010,8 @@ void governorThread(void *, wait_result_t) {
     uint64_t lastSubmitNs = 0;
     bool haveSubmit = false;
     uint64_t winNs = 0, khzNs[3] = {}, busyNs[3] = {};
+    uint64_t stateNs[3] = {}, cpuBusyNs[8] = {};
+    uint32_t stateMinKHz[3] = {}, stateMaxKHz[3] = {};
     uint32_t changes[3] = {};
     uint32_t full[3] = {}, late[3] = {};
     uint64_t fullVote[3] = {}, fullState[3] = {};   // sums of MHz over the windows counted in full
@@ -1162,6 +1168,8 @@ void governorThread(void *, wait_result_t) {
         }
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(dt, &ns);
+        for (unsigned c = 0; c < kCpus; ++c)
+            cpuBusyNs[c] += (uint64_t)cpuBusy[c] * ns;
         if (&sheng_frame_until) {
             const bool demand = interactive && framing && !policy.sched_low_power &&
                 (busy[1] >= 850u || busy[2] >= 850u);
@@ -1303,6 +1311,11 @@ void governorThread(void *, wait_result_t) {
             const unsigned effMax = sheng_cpufreq_effective_max_index(l.khz, l.count, d, policy.max_khz[d], effPolicyThermPct, effEFloorKHz);
             const uint32_t curKHz = levelKHz(l, cur[d]);
             const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
+            if (stateKHz) {
+                stateNs[d] += (uint64_t)stateKHz * ns;
+                if (!stateMinKHz[d] || stateKHz < stateMinKHz[d]) stateMinKHz[d] = stateKHz;
+                if (stateKHz > stateMaxKHz[d]) stateMaxKHz[d] = stateKHz;
+            }
             unsigned want = effMax;
             if (busy[d] < 700) {
                 const uint64_t need = (uint64_t)curKHz * busy[d] * 150 / 100000;
@@ -1615,20 +1628,74 @@ void governorThread(void *, wait_result_t) {
             ring[n & (kCpuFreqRing - 1)] = rec;
         }
         if (winNs >= 10000000000ull) {
+            IOLockLock(gLock);
             for (unsigned d = 0; d < 3; ++d) {
                 native_cpufreq_gov[d * 3] = changes[d];
                 native_cpufreq_gov[d * 3 + 1] = (uint32_t)(khzNs[d] / winNs);
                 native_cpufreq_gov[d * 3 + 2] = (uint32_t)(busyNs[d] / winNs);
                 changes[d] = 0; khzNs[d] = busyNs[d] = 0;
+                native_cpufreq_state[d * 3] = (uint32_t)(stateNs[d] / winNs);
+                native_cpufreq_state[d * 3 + 1] = stateMinKHz[d];
+                native_cpufreq_state[d * 3 + 2] = stateMaxKHz[d];
+                stateNs[d] = 0; stateMinKHz[d] = stateMaxKHz[d] = 0;
                 native_cpufreq_ramp[d * 3] = full[d];
                 native_cpufreq_ramp[d * 3 + 1] = late[d];
                 native_cpufreq_ramp[d * 3 + 2] = fullVote[d] ? (uint32_t)(fullState[d] * 100 / fullVote[d]) : 0;
                 full[d] = late[d] = 0; fullVote[d] = fullState[d] = 0;
             }
+            for (unsigned c = 0; c < kCpus; ++c) {
+                native_cpufreq_cpubusy[c] = (uint32_t)(cpuBusyNs[c] / winNs);
+                cpuBusyNs[c] = 0;
+            }
+            IOLockUnlock(gLock);
             winNs = 0;
         }
     }
 }
+}
+
+extern "C" size_t sheng_cpufreq_stats_text(char *out, size_t capacity) {
+    if (!out || !capacity) return 0;
+    uint32_t gov[9], state[9], th[9], ramp[9], cpubusy[8];
+    IOLock *lock = gLock;
+    if (!lock) return 0;
+    IOLockLock(lock);
+    for (unsigned i = 0; i < 9; ++i) {
+        gov[i] = native_cpufreq_gov[i];
+        state[i] = native_cpufreq_state[i];
+        th[i] = native_cpufreq_throttle[i];
+        ramp[i] = native_cpufreq_ramp[i];
+    }
+    for (unsigned c = 0; c < 8; ++c) cpubusy[c] = native_cpufreq_cpubusy[c];
+    const uint32_t recMask = __atomic_load_n(&gAppliedRecMask, __ATOMIC_ACQUIRE);
+    const uint32_t parkedMask = __atomic_load_n(&gAppliedPsciParkedMask, __ATOMIC_ACQUIRE);
+    const uint32_t panelPark = __atomic_load_n(&gPanelOffParkMode, __ATOMIC_ACQUIRE);
+    IOLockUnlock(lock);
+    size_t n = 0;
+    if (n < capacity) {
+        const int k = snprintf(out + n, capacity - n, "version=1\n");
+        if (k > 0) n += (size_t)k;
+    }
+    for (unsigned d = 0; d < 3 && n < capacity; ++d) {
+        const int k = snprintf(out + n, capacity - n,
+            "d%u changes=%u mean_vote_mhz=%u mean_state_khz=%u min_state_khz=%u max_state_khz=%u mean_busy_pm=%u "
+            "throttle_busy=%u throttle_limited=%u throttle_low_mhz=%u ramp_full=%u ramp_late=%u ramp_state_pct=%u\n",
+            d, gov[d * 3], gov[d * 3 + 1], state[d * 3], state[d * 3 + 1], state[d * 3 + 2], gov[d * 3 + 2],
+            th[d * 3], th[d * 3 + 1], th[d * 3 + 2], ramp[d * 3], ramp[d * 3 + 1], ramp[d * 3 + 2]);
+        if (k > 0) n += (size_t)k;
+    }
+    if (n < capacity) {
+        const int k = snprintf(out + n, capacity - n,
+            "cpu_busy_10s_pm=%u,%u,%u,%u,%u,%u,%u,%u\n",
+            cpubusy[0], cpubusy[1], cpubusy[2], cpubusy[3], cpubusy[4], cpubusy[5], cpubusy[6], cpubusy[7]);
+        if (k > 0) n += (size_t)k;
+    }
+    if (n < capacity) {
+        const int k = snprintf(out + n, capacity - n,
+            "masks rec=0x%x parked=0x%x panel_off_park=%u\n", recMask, parkedMask, panelPark);
+        if (k > 0) n += (size_t)k;
+    }
+    return n < capacity ? n : capacity - 1;
 }
 
 extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {

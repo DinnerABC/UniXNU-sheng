@@ -2760,6 +2760,13 @@ static int brightIdleL3Test() {
     CHECK(field(lineFor(text, "l3 "), "vote_khz") == 300000);
     text = runN({10, 10, 10, 500, 10, 10, 10, 10}, 1);
     CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1708800);
+    char stats[SHENG_CPUFREQ_SNAPSHOT_TEXT];
+    const size_t statsLen = sheng_cpufreq_stats_text(stats, sizeof stats);
+    CHECK(statsLen > 0 && statsLen < sizeof stats);
+    CHECK(std::strncmp(stats, "version=1\n", 10) == 0);
+    CHECK(std::strstr(stats, "mean_state_khz=") != nullptr);
+    CHECK(std::strstr(stats, "cpu_busy_10s_pm=") != nullptr);
+    CHECK(std::strstr(stats, "masks rec=") != nullptr);
     gHostGpuRenderActive.store(true, std::memory_order_relaxed);
     gHostPrimeRole.store(3u, std::memory_order_relaxed);
     sheng_gpu_busy_pm = 450u;
