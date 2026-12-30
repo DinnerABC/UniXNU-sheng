@@ -335,6 +335,7 @@ unsigned gGoldShedMode = 1u;
 bool gD2ShedTurbo = false;
 uint32_t gIdleRenderGate = 1u;
 uint32_t gBrightIdleParkMode = 0u;
+uint32_t gRuntimeBoostMs = 200u, gRuntimeFrameMs = 120u, gRuntimeLaunchMs = 600u;
 uint32_t gAppliedRecMask = SHENG_CPU_MASK_ALL;
 volatile uint32_t gAppliedPsciParkedMask = 0u;
 uint32_t gD1LmhCapKHz = 2323200u;
@@ -969,10 +970,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t l3DownNs = 0;
     sheng_cpufreq_l3_idle_state l3IdleSt = {};
     bool l3Ready = false;
-    uint64_t boostAbs = 0, gentleBoostAbs = 0, boostEnd = 0;
-    nanoseconds_to_absolutetime((uint64_t)gBoostMs * 1000000, &boostAbs);
-    const unsigned gentleMs = gBoostMs > SHENG_CPUFREQ_LPM_HID_MAX_MS ? SHENG_CPUFREQ_LPM_HID_MAX_MS : gBoostMs;
-    nanoseconds_to_absolutetime((uint64_t)gentleMs * 1000000, &gentleBoostAbs);
+    uint64_t boostEnd = 0;
     // Touch reports (native_hid_input_events[6]), plus when cpufreq-hid-boost=1 (default): hardware/home button HID
     // events ([4], [5]; strictly excluding [3] which is NativeHidInput's 1 s periodic idle tick) and keyboard/touchpad
     // pointer/mouse/scroll HID input reports (native_keyboard_hid_stats[1] from KeyboardCover.cpp).
@@ -987,16 +985,14 @@ void governorThread(void *, wait_result_t) {
     uint32_t hidCount = hidActivity();
     uint64_t frameAbs = 0, frameEnd = 0;
     uint64_t lastInput = 0, launchStart = 0, scrollEnd = 0;
-    uint64_t repeatAbs = 0, launchAbs = 0, inputAgeAbs = 0, scrollAbs = 0;
+    uint64_t repeatAbs = 0, inputAgeAbs = 0, scrollAbs = 0;
     nanoseconds_to_absolutetime(100000000ull, &repeatAbs);
-    nanoseconds_to_absolutetime(600000000ull, &launchAbs);
     nanoseconds_to_absolutetime(2000000000ull, &inputAgeAbs);
     nanoseconds_to_absolutetime(260000000ull, &scrollAbs);
     uint32_t seenExec = __atomic_load_n(&gAppExecSerial, __ATOMIC_RELAXED);
     uint32_t launches = 0;
     uint64_t chargeBurstStartMs = 0;
 
-    nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
     // Track all GPU submit methods (Method 5/19/21 via exported helper when linked, else [5]+[19]+[21]).
     auto gpuSubmitCount = [&]() -> uint32_t {
         if (&native_adreno_submit_count) return native_adreno_submit_count();
@@ -1098,6 +1094,9 @@ void governorThread(void *, wait_result_t) {
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
+        const uint32_t launchMsNow = __atomic_load_n(&gRuntimeLaunchMs, __ATOMIC_ACQUIRE);
+        uint64_t launchAbsNow = 0;
+        if (launchMsNow) nanoseconds_to_absolutetime((uint64_t)launchMsNow * 1000000ull, &launchAbsNow);
         const uint32_t powerMode = readPowerMode();
         const bool panelOff = readPanelOff() != 0;
         const uint32_t liveThermLevel = readThermalLevel();
@@ -1109,12 +1108,21 @@ void governorThread(void *, wait_result_t) {
             hidCount = nowHid;
             if (lastInput && t - lastInput <= repeatAbs) scrollEnd = t + scrollAbs;
             lastInput = t;
-            const uint64_t hidSpan = policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL ? boostAbs : gentleBoostAbs;
+            const uint32_t boostMsNow = __atomic_load_n(&gRuntimeBoostMs, __ATOMIC_ACQUIRE);
+            uint64_t fullSpan = 0, gentleSpan = 0;
+            if (boostMsNow) nanoseconds_to_absolutetime((uint64_t)boostMsNow * 1000000ull, &fullSpan);
+            const uint32_t gentleMsNow = boostMsNow > SHENG_CPUFREQ_LPM_HID_MAX_MS ? SHENG_CPUFREQ_LPM_HID_MAX_MS : boostMsNow;
+            if (gentleMsNow) nanoseconds_to_absolutetime((uint64_t)gentleMsNow * 1000000ull, &gentleSpan);
+            if (!boostMsNow) boostEnd = 0;
+            const uint64_t hidSpan = policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL ? fullSpan : gentleSpan;
             if (policy.hid_boost_mode != SHENG_CPUFREQ_HID_NONE && hidSpan) {
                 if (t >= boostEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
                 boostEnd = t + hidSpan;
             }
         }
+        const uint32_t frameMsNow = __atomic_load_n(&gRuntimeFrameMs, __ATOMIC_ACQUIRE);
+        frameAbs = 0;
+        if (frameMsNow) nanoseconds_to_absolutetime((uint64_t)frameMsNow * 1000000ull, &frameAbs);
         if (frameAbs && (&native_adreno_submit_count || &native_adreno_method_stats)) {
             const uint32_t now = gpuSubmitCount();
             if (now != submits) {
@@ -1137,18 +1145,18 @@ void governorThread(void *, wait_result_t) {
         const bool interactive = !panelOff && policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL;
         if (!interactive) lastInput = launchStart = scrollEnd = 0;
         if (interactive && execSerial != seenExec && lastInput && t - lastInput <= inputAgeAbs &&
-            (!launchStart || t - launchStart >= launchAbs)) {
+            (!launchStart || t - launchStart >= launchAbsNow)) {
             launchStart = t;
             lastInput = 0;
             ++launches;
         }
         seenExec = execSerial;
-        const bool launching = launchStart && t - launchStart < launchAbs;
+        const bool launching = launchStart && t - launchStart < launchAbsNow;
         const bool scrolling = interactive && framing && t < scrollEnd && !launching;
         // Placement only. Never extend a vote or treat passive frames as input.
         if (&sheng_sched_ui_until) {
             const uint64_t until = !interactive || policy.sched_low_power ? 0 :
-                launching ? launchStart + launchAbs :
+                launching ? launchStart + launchAbsNow :
                 scrolling ? (scrollEnd < frameEnd ? scrollEnd : frameEnd) : boost ? boostEnd : 0;
             __atomic_store_n(&sheng_sched_ui_until, until, __ATOMIC_RELEASE);
         }
@@ -1838,6 +1846,30 @@ extern "C" int sheng_cpufreq_bright_idle_park_control(int set, int value) {
     return 0;
 }
 
+extern "C" int sheng_cpufreq_boost_ms_control(int set, int value) {
+    if (gMode < 4) return -1;
+    if (!set) return (int)__atomic_load_n(&gRuntimeBoostMs, __ATOMIC_ACQUIRE);
+    if (value < 0 || value > 2000) return -2;
+    __atomic_store_n(&gRuntimeBoostMs, (uint32_t)value, __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" int sheng_cpufreq_frame_ms_control(int set, int value) {
+    if (gMode < 4) return -1;
+    if (!set) return (int)__atomic_load_n(&gRuntimeFrameMs, __ATOMIC_ACQUIRE);
+    if (value < 0 || value > 2000) return -2;
+    __atomic_store_n(&gRuntimeFrameMs, (uint32_t)value, __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" int sheng_cpufreq_launch_ms_control(int set, int value) {
+    if (gMode < 4) return -1;
+    if (!set) return (int)__atomic_load_n(&gRuntimeLaunchMs, __ATOMIC_ACQUIRE);
+    if (value < 0 || value > 5000) return -2;
+    __atomic_store_n(&gRuntimeLaunchMs, (uint32_t)value, __ATOMIC_RELEASE);
+    return 0;
+}
+
 extern "C" void sheng_cpufreq_probe(void) {
     unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 200, frameMs = 120, framePct = 60, primeFramePct = 75, hidBoost = 1;
     unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
@@ -1884,6 +1916,7 @@ extern "C" void sheng_cpufreq_probe(void) {
     gLastAwdlPanelOff = 0u;
     PE_parse_boot_argn("cpufreq-frame-ms", &frameMs, sizeof(frameMs));
     gBoostMs = boostMs;
+    __atomic_store_n(&gRuntimeBoostMs, boostMs > 2000u ? 2000u : boostMs, __ATOMIC_RELEASE);
     PE_parse_boot_argn("cpufreq-frame-pct", &framePct, sizeof(framePct));
     unsigned framePctP = framePct;
     PE_parse_boot_argn("cpufreq-frame-p-pct", &framePctP, sizeof(framePctP));
@@ -1891,6 +1924,8 @@ extern "C" void sheng_cpufreq_probe(void) {
         PE_parse_boot_argn("cpufreq-frame-x3-pct", &primeFramePct, sizeof(primeFramePct));
     }
     gFrameMs = frameMs;
+    __atomic_store_n(&gRuntimeFrameMs, frameMs > 2000u ? 2000u : frameMs, __ATOMIC_RELEASE);
+    __atomic_store_n(&gRuntimeLaunchMs, 600u, __ATOMIC_RELEASE);
     gFramePct = framePct > 100 ? 100 : framePct;
     gFramePctP = framePctP > 100 ? 100 : framePctP;
     gFramePctPrime = primeFramePct > 100 ? 100 : primeFramePct;

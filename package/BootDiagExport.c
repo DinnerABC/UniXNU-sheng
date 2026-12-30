@@ -670,6 +670,9 @@ extern int sheng_panel_power_control(int set, int value) __attribute__((weak_imp
 extern int sheng_panel_power_stats(uint32_t out[8]) __attribute__((weak_import));
 extern int sheng_cpufreq_bright_save_control(int set, int value) __attribute__((weak_import));
 extern int sheng_cpufreq_bright_idle_park_control(int set, int value) __attribute__((weak_import));
+extern int sheng_cpufreq_boost_ms_control(int set, int value) __attribute__((weak_import));
+extern int sheng_cpufreq_frame_ms_control(int set, int value) __attribute__((weak_import));
+extern int sheng_cpufreq_launch_ms_control(int set, int value) __attribute__((weak_import));
 extern int sheng_cpufreq_idle_render_gate_control(int set, int value) __attribute__((weak_import));
 extern int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));
 extern int native_ufs_ah8_control(int set, int value) __attribute__((weak_import));
@@ -861,6 +864,51 @@ static const char d_cpufreq_bright_idle_park[] BDE_DC =
     "Bright long-idle E-core scheduling guidance (0=off default, 1=recommend E cores after 2s)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_bright_idle_park, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_cpufreq_bright_idle_park, "I", d_cpufreq_bright_idle_park);
+
+static int unixnu_cpufreq_boost_ms SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_cpufreq_boost_ms_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_cpufreq_boost_ms_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_cpufreq_boost_ms_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_unixnu_cpufreq_boost_ms[] BDE_DC = "Runtime CPU HID/touch boost hold in ms (0..2000)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_boost_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_cpufreq_boost_ms, "I", d_unixnu_cpufreq_boost_ms);
+
+static int unixnu_cpufreq_frame_ms SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_cpufreq_frame_ms_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_cpufreq_frame_ms_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_cpufreq_frame_ms_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_unixnu_cpufreq_frame_ms[] BDE_DC = "Runtime CPU frame floor hold in ms (0..2000)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_frame_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_cpufreq_frame_ms, "I", d_unixnu_cpufreq_frame_ms);
+
+static int unixnu_cpufreq_launch_ms SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_cpufreq_launch_ms_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_cpufreq_launch_ms_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_cpufreq_launch_ms_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_unixnu_cpufreq_launch_ms[] BDE_DC = "Runtime CPU launch boost hold in ms (0..5000)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_launch_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_cpufreq_launch_ms, "I", d_unixnu_cpufreq_launch_ms);
 
 static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
@@ -1508,6 +1556,22 @@ extern volatile uint32_t native_adreno_maint_scoped __attribute__((weak_import))
 extern volatile uint32_t native_adreno_impw_seed_skip __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs_extra[5] __attribute__((weak_import));
+extern int native_gpu_touch_boost_control(int set, uint32_t value) __attribute__((weak_import));
+static int unixnu_gpu_touch_boost_ms SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&native_gpu_touch_boost_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = native_gpu_touch_boost_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return native_gpu_touch_boost_control(1, (uint32_t)value) < 0 ? EINVAL : 0;
+}
+static const char d_gpu_touch_boost_ms[] BDE_DC =
+    "GPU DCVS touch boost hold in milliseconds (0=off default, valid 0..5000)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpu_touch_boost_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_gpu_touch_boost_ms, "I", d_gpu_touch_boost_ms);
 extern volatile uint32_t native_gpu_llcc[16] __attribute__((weak_import));
 extern volatile uint32_t sheng_edge_cross_type_steals[2] __attribute__((weak_import));
 extern volatile uint32_t sheng_edge_idle_beside_excess[2] __attribute__((weak_import));

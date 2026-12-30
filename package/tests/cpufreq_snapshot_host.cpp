@@ -2829,6 +2829,29 @@ static int brightIdleL3Test() {
     CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_ALL);
     CHECK(lineFor(snapshot(), "version=").find("rec_mask=0xff ") != std::string::npos);
     CHECK(sheng_cpufreq_bright_idle_park_control(1, 0) == 0);
+    {
+        const int b0 = sheng_cpufreq_boost_ms_control(0, 0);
+        CHECK(b0 >= 0);
+        CHECK(sheng_cpufreq_boost_ms_control(1, 500) == 0);
+        CHECK(sheng_cpufreq_boost_ms_control(0, 0) == 500);
+        CHECK(sheng_cpufreq_boost_ms_control(1, 2001) == -2);
+        CHECK(sheng_cpufreq_boost_ms_control(0, 0) == 500);
+        CHECK(sheng_cpufreq_boost_ms_control(1, b0) == 0);
+        const int f0 = sheng_cpufreq_frame_ms_control(0, 0);
+        CHECK(f0 >= 0);
+        CHECK(sheng_cpufreq_frame_ms_control(1, 250) == 0);
+        CHECK(sheng_cpufreq_frame_ms_control(0, 0) == 250);
+        CHECK(sheng_cpufreq_frame_ms_control(1, 2001) == -2);
+        CHECK(sheng_cpufreq_frame_ms_control(0, 0) == 250);
+        CHECK(sheng_cpufreq_frame_ms_control(1, f0) == 0);
+        const int l0 = sheng_cpufreq_launch_ms_control(0, 0);
+        CHECK(l0 >= 0);
+        CHECK(sheng_cpufreq_launch_ms_control(1, 900) == 0);
+        CHECK(sheng_cpufreq_launch_ms_control(0, 0) == 900);
+        CHECK(sheng_cpufreq_launch_ms_control(1, 5001) == -2);
+        CHECK(sheng_cpufreq_launch_ms_control(0, 0) == 900);
+        CHECK(sheng_cpufreq_launch_ms_control(1, l0) == 0);
+    }
     char stats[SHENG_CPUFREQ_SNAPSHOT_TEXT];
     const size_t statsLen = sheng_cpufreq_stats_text(stats, sizeof stats);
     CHECK(statsLen > 0 && statsLen < sizeof stats);
