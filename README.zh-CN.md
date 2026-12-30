@@ -4,7 +4,7 @@
 
 属于 [UniXNU](https://github.com/UniXNU/UniXNU)。小米平板 6S Pro 12.4 (`sheng`, SM8550)，基于 [UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common)。
 
-个人分支沿用 v0 分离载荷和独立 unixnu 分区。保留原厂音频、BLC2、chg5 充电限制、前台调度、内核笔（`touch-pen=4`）和上游 NativeTouchID 服务。待机 CPU/L3 门控改用持续渲染工作而不是原始 GPU 渲染租约（`cpufreq-idle-render-gate` 默认 1）；root-only 运行时 sysctl `kern.unixnu_cpufreq_idle_render_gate` 可不追加启动参数切换同一门控（1 按渲染工作门控，0 原始租约门控）。`kern.unixnu_cpufreq_stats` 返回最近完成的 10 秒每域 vote/state/busy/throttle/ramp 汇总与每 CPU busy，`kern.unixnu_armcpu_stats` 导出 ArmCpu 的 wake/IPI 与 PSCI 计数行。手写笔 App 独立维护。指纹解锁和笔低延迟仍待实机验证。
+个人分支沿用 v0 分离载荷和独立 unixnu 分区。保留原厂音频、BLC2、chg5 充电限制、前台调度、内核笔（`touch-pen=4`）和上游 NativeTouchID 服务。待机 CPU/L3 门控改用持续渲染工作而不是原始 GPU 渲染租约（`cpufreq-idle-render-gate` 默认 1）；root-only 运行时 sysctl `kern.unixnu_cpufreq_idle_render_gate` 可不追加启动参数切换同一门控（1 按渲染工作门控，0 原始租约门控）。`kern.unixnu_cpufreq_stats` 返回最近完成的 10 秒每域 vote/state/busy/throttle/ramp 汇总与每 CPU busy，`kern.unixnu_armcpu_stats` 导出 ArmCpu 的 wake/IPI 与 PSCI 计数行。充电热控先减充电电流：正常充电热档 0–10 完全不限 CPU，只有高温档 11–15 才给 d1/d2 加温和上限（95/90/85/80%，传感器安全时短时 HID 突发可放宽）。charge1 构建 7 个 120W 样本在 35.55–36.41°C 保持 `charge_cap_pct=0`；短时 8 线程负载后档 7 时充电 FCC 从 22A 降到 14.1A，CPU 仍不受充电限频且 d1 投票 2803.2MHz。手写笔 App 独立维护。指纹解锁和笔低延迟仍待实机验证。
 
 个人版 Metal 4 使用 [DinnerABC/NativeMetal](https://github.com/DinnerABC/NativeMetal/tree/personal/sheng-macos)。同步上游后，在 `configs/companion-pins.toml` 同步更新 Core 和 NativeMetal 提交，再运行 `python3 scripts/check-companion-pins.py`。
 
