@@ -2813,6 +2813,37 @@ static int brightIdleL3Test() {
         CHECK(sheng_cpufreq_frame_floor_gate_control(0, 0) == savedFrameFloorGate);
     }
     {
+        const int savedScrollD2Gate = sheng_cpufreq_scroll_d2_boost_gate_control(0, 0);
+        CHECK(savedScrollD2Gate == 0);
+        CHECK(sheng_cpufreq_scroll_d2_boost_gate_control(1, -1) == -2);
+        CHECK(sheng_cpufreq_scroll_d2_boost_gate_control(1, 2) == -2);
+        CHECK(sheng_cpufreq_scroll_d2_boost_gate_control(0, 0) == 0);
+        const uint64_t busyValues[] = {0ull, 749ull, 750ull, 899ull, 900ull, 901ull, 1000ull};
+        for (int gate = 0; gate <= 1; ++gate) {
+            CHECK(sheng_cpufreq_scroll_d2_boost_gate_control(1, gate) == 0);
+            CHECK(sheng_cpufreq_scroll_d2_boost_gate_control(0, 0) == gate);
+            for (unsigned d = 0; d < 3u; ++d) {
+                for (unsigned flags = 0; flags < 16u; ++flags) {
+                    const bool scrolling = (flags & 1u) != 0u;
+                    const bool launching = (flags & 2u) != 0u;
+                    const bool renderFraming = (flags & 4u) != 0u;
+                    const bool panelOff = (flags & 8u) != 0u;
+                    for (uint64_t busyPm : busyValues) {
+                        const bool expected = gate == 1 && d == 2u &&
+                            flags == 1u && busyPm < 900ull;
+                        CHECK(shouldGateScrollD2Boost(
+                            d, scrolling, launching, renderFraming,
+                            panelOff, busyPm) == expected);
+                    }
+                }
+            }
+        }
+        CHECK(sheng_cpufreq_scroll_d2_boost_gate_control(1, -1) == -2);
+        CHECK(sheng_cpufreq_scroll_d2_boost_gate_control(0, 0) == 1);
+        CHECK(sheng_cpufreq_scroll_d2_boost_gate_control(1, savedScrollD2Gate) == 0);
+        CHECK(sheng_cpufreq_scroll_d2_boost_gate_control(0, 0) == savedScrollD2Gate);
+    }
+    {
         const uint64_t hold = SHENG_CPUFREQ_BRIGHT_PARK_HOLD_NS;
         CHECK(hold == UINT64_C(2000000000));
         CHECK(sheng_cpufreq_bright_idle_rec_mask(0u, 1u, hold, 0u, 0, 1) == 0xffu);
