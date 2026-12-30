@@ -1332,7 +1332,7 @@ if MACOS:
                 KITS / 'QcomCdsp/ShengCdspPlatform.h', KITS / 'QcomCdsp/QcomCdsp.h', KITS / 'QcomCdsp/QcomCdspAbi.h',
                 KITS / 'QcomCdsp/QcomCdspMmu.h', KITS / 'QcomCdsp/QcomCdspMmu.c',
                 KITS / 'QcomCdsp/QcomCdspProto.h', KITS / 'QcomCdsp/QcomCdspProto.c',
-                KITS / 'QcomCdsp/QcomFastrpcListener.h', KITS / 'QcomCdsp/QcomCdspPas.cpp',
+                KITS / 'QcomCdsp/QcomDirectPlan.h', KITS / 'QcomCdsp/QcomFastrpcListener.h', KITS / 'QcomCdsp/QcomCdspPas.cpp',
                 KITS / 'QcomCdsp/QcomCdspService.cpp',
                 KITS / 'NativeANE/NativeVirtAne.h', KITS / 'NativeANE/NativeVirtAne.cpp',
                 Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
