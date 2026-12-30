@@ -2772,6 +2772,78 @@ static int brightIdleL3Test() {
     CHECK(sheng_cpufreq_idle_render_gate_control(1, 2) == -2 && !gIdleRenderGate);
     CHECK(sheng_cpufreq_idle_render_gate_control(1, 1) == 0 && gIdleRenderGate);
     {
+        const int savedFrameFloorGate = sheng_cpufreq_frame_floor_gate_control(0, 0);
+        CHECK(savedFrameFloorGate == 0);
+        // Gate 0 preserves the legacy raw-framing floor.
+        CHECK(sheng_cpufreq_frame_floor_gate_control(1, 0) == 0);
+        CHECK(sheng_cpufreq_frame_floor_gate_control(0, 0) == 0);
+        // Arguments: framing, renderFraming, scrolling, boost, launching, panelOff.
+        CHECK( shouldApplyFrameFloor(true,  false, false, false, false, false));
+        CHECK( shouldApplyFrameFloor(true,  false, false, false, false, true));
+        CHECK( shouldApplyFrameFloor(true,  true,  false, false, false, false));
+        CHECK(!shouldApplyFrameFloor(false, true,  true,  true,  true,  false));
+        // Invalid writes return -2 (mapped to EINVAL by BootDiagExport).
+        CHECK(sheng_cpufreq_frame_floor_gate_control(1, -1) == -2);
+        CHECK(sheng_cpufreq_frame_floor_gate_control(1, 2) == -2);
+        CHECK(sheng_cpufreq_frame_floor_gate_control(0, 0) == 0);
+        // Gate 1 suppresses floor for non-render non-interactive framing.
+        CHECK(sheng_cpufreq_frame_floor_gate_control(1, 1) == 0);
+        CHECK(sheng_cpufreq_frame_floor_gate_control(0, 0) == 1);
+        CHECK(!shouldApplyFrameFloor(true, false, false, false, false, false));
+        // Each qualifying foreground signal independently permits the floor.
+        CHECK( shouldApplyFrameFloor(true, true,  false, false, false, false));
+        CHECK( shouldApplyFrameFloor(true, false, true,  false, false, false));
+        CHECK( shouldApplyFrameFloor(true, false, false, true,  false, false));
+        CHECK( shouldApplyFrameFloor(true, false, false, false, true,  false));
+        // Panel off overrides render work and all interaction signals.
+        CHECK(!shouldApplyFrameFloor(true, true,  false, false, false, true));
+        CHECK(!shouldApplyFrameFloor(true, false, true,  false, false, true));
+        CHECK(!shouldApplyFrameFloor(true, false, false, true,  false, true));
+        CHECK(!shouldApplyFrameFloor(true, false, false, false, true,  true));
+        CHECK(!shouldApplyFrameFloor(true, true,  true,  true,  true,  true));
+        // Interaction alone cannot manufacture a frame lease.
+        CHECK(!shouldApplyFrameFloor(false, false, false, false, false, false));
+        CHECK(!shouldApplyFrameFloor(false, true,  true,  true,  true,  false));
+        // Invalid writes preserve enabled state.
+        CHECK(sheng_cpufreq_frame_floor_gate_control(1, -1) == -2);
+        CHECK(sheng_cpufreq_frame_floor_gate_control(1, 2) == -2);
+        CHECK(sheng_cpufreq_frame_floor_gate_control(0, 0) == 1);
+        // Restore original control before subsequent governor tests.
+        CHECK(sheng_cpufreq_frame_floor_gate_control(1, savedFrameFloorGate) == 0);
+        CHECK(sheng_cpufreq_frame_floor_gate_control(0, 0) == savedFrameFloorGate);
+    }
+    {
+        const int savedScrollD2Gate = sheng_cpufreq_scroll_d2_boost_gate_control(0, 0);
+        CHECK(savedScrollD2Gate == 0);
+        CHECK(sheng_cpufreq_scroll_d2_boost_gate_control(1, -1) == -2);
+        CHECK(sheng_cpufreq_scroll_d2_boost_gate_control(1, 2) == -2);
+        CHECK(sheng_cpufreq_scroll_d2_boost_gate_control(0, 0) == 0);
+        const uint64_t busyValues[] = {0ull, 749ull, 750ull, 899ull, 900ull, 901ull, 1000ull};
+        for (int gate = 0; gate <= 1; ++gate) {
+            CHECK(sheng_cpufreq_scroll_d2_boost_gate_control(1, gate) == 0);
+            CHECK(sheng_cpufreq_scroll_d2_boost_gate_control(0, 0) == gate);
+            for (unsigned d = 0; d < 3u; ++d) {
+                for (unsigned flags = 0; flags < 16u; ++flags) {
+                    const bool scrolling = (flags & 1u) != 0u;
+                    const bool launching = (flags & 2u) != 0u;
+                    const bool renderFraming = (flags & 4u) != 0u;
+                    const bool panelOff = (flags & 8u) != 0u;
+                    for (uint64_t busyPm : busyValues) {
+                        const bool expected = gate == 1 && d == 2u &&
+                            flags == 1u && busyPm < 900ull;
+                        CHECK(shouldGateScrollD2Boost(
+                            d, scrolling, launching, renderFraming,
+                            panelOff, busyPm) == expected);
+                    }
+                }
+            }
+        }
+        CHECK(sheng_cpufreq_scroll_d2_boost_gate_control(1, -1) == -2);
+        CHECK(sheng_cpufreq_scroll_d2_boost_gate_control(0, 0) == 1);
+        CHECK(sheng_cpufreq_scroll_d2_boost_gate_control(1, savedScrollD2Gate) == 0);
+        CHECK(sheng_cpufreq_scroll_d2_boost_gate_control(0, 0) == savedScrollD2Gate);
+    }
+    {
         const uint64_t hold = SHENG_CPUFREQ_BRIGHT_PARK_HOLD_NS;
         CHECK(hold == UINT64_C(2000000000));
         CHECK(sheng_cpufreq_bright_idle_rec_mask(0u, 1u, hold, 0u, 0, 1) == 0xffu);

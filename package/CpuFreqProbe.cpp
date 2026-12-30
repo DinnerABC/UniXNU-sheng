@@ -334,6 +334,8 @@ bool gEShedEnabled = true;
 unsigned gGoldShedMode = 1u;
 bool gD2ShedTurbo = false;
 uint32_t gIdleRenderGate = 1u;
+uint32_t gFrameFloorGate = 0u;
+uint32_t gScrollD2BoostGate = 0u;
 uint32_t gBrightIdleParkMode = 0u;
 uint32_t gRuntimeBoostMs = 200u, gRuntimeFrameMs = 120u, gRuntimeLaunchMs = 600u;
 uint32_t gAppliedRecMask = SHENG_CPU_MASK_ALL;
@@ -393,6 +395,22 @@ static bool chargeBurst(uint64_t &start, uint64_t ms, bool input) {
     if (!start) start = ms;
     return ms - start < 600u;
 }
+static inline bool shouldApplyFrameFloor(bool framing, bool renderFraming,
+                                        bool scrolling, bool boost,
+                                        bool launching, bool panelOff) {
+    if (!framing) return false;
+    if (!__atomic_load_n(&gFrameFloorGate, __ATOMIC_ACQUIRE)) return true;
+    return !panelOff && (renderFraming || scrolling || boost || launching);
+}
+
+static inline bool shouldGateScrollD2Boost(unsigned domain, bool scrolling,
+                                           bool launching, bool renderFraming,
+                                           bool panelOff, uint64_t d2BusyPm) {
+    if (domain != 2u) return false;
+    if (__atomic_load_n(&gScrollD2BoostGate, __ATOMIC_ACQUIRE) == 0u) return false;
+    return scrolling && !launching && !renderFraming && !panelOff && d2BusyPm < 900ull;
+}
+
 static uint32_t chargeInteractiveCap(uint32_t base, uint32_t tier, bool burst,
                                      bool allowed, const ShengThermalBoostSnapshot &s) {
     if (!base || !burst || !allowed || tier < 11 || tier > 15 || s.over_any ||
@@ -1262,6 +1280,14 @@ void governorThread(void *, wait_result_t) {
                 &renderWorkloadSt, framing ? 1 : 0, hasGpuRender ? 1 : 0,
                 primeIsRender ? 1 : 0, gpuBusyPm) != 0;
         }
+        const bool applyFrameFloor = shouldApplyFrameFloor(
+            framing, renderFraming, scrolling, boost, launching, panelOff);
+        // snapshotBegin captured raw framing before render classification.
+        // Report the effective CPU frame floor in both flag copies.
+        if (framing && !applyFrameFloor) {
+            rec.flags &= ~2u;
+            gSnapshot.flags &= ~2u;
+        }
         // The render lease can pin P/L3 at idle. Gate idle savings on actual
         // render work. Interaction, framing and boost still ramp independently.
         const uint32_t idleGateOn = __atomic_load_n(&gIdleRenderGate, __ATOMIC_ACQUIRE) != 0u;
@@ -1332,7 +1358,7 @@ void governorThread(void *, wait_result_t) {
                 want = 0;
                 while (want < effMax && l.khz[want] < need) ++want;
                 /* R11: modest 1017.6 MHz lift on unclipped GC/Sound bursts (strictly bounded by framing cap below). */
-                if (d == 0 && !gThermalLegacy && framing && !d2Clipped && !d2SevereClip && !pLmhActive && busy[0] >= 500u) {
+                if (d == 0 && !gThermalLegacy && applyFrameFloor && !d2Clipped && !d2SevereClip && !pLmhActive && busy[0] >= 500u) {
                     while (want < effMax && l.khz[want] < 1017600u) ++want;
                 }
             }
@@ -1350,7 +1376,7 @@ void governorThread(void *, wait_result_t) {
                     fullState[d] += stateKHz / 1000;
                 }
             }
-            if (framing && (d > 0 || gThermalLegacy)) {
+            if (applyFrameFloor && (d > 0 || gThermalLegacy)) {
                 const unsigned framePct = policy.frame_pct[d];
                 while (want < effMax && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[effMax] * framePct) ++want;
             }
@@ -1394,10 +1420,13 @@ void governorThread(void *, wait_result_t) {
             const bool d2ShedTurboOk = gD2ShedTurbo && goldShedSt.active && !d2Clipped && shedCoresQuiet;
             const bool d2MultiGoldRailBlock = (!gThermalLegacy && d == 2 && gD1LmhCapKHz && framing &&
                 ((d1HotCores >= 2u && !d2ShedTurboOk) || (goldShedSt.active && d2Clipped)));
+            const bool scrollD2Gated = shouldGateScrollD2Boost(
+                d, scrolling, launching, renderFraming, panelOff, busy[d]);
             const bool boostAllowed = policy.allow_turbo != 0 && gBoostEnabled && l.hasBoost &&
                 boostAdmitted(d, thermNowNs, stateKHz, w.voted >= 0 ? w.votedKHz : 0,
                               &sheng_thermal_boost_snapshot ? &tsnap : nullptr, tsnapHave) &&
-                !d2MultiGoldRailBlock && !((gameKneeActive || antiLmhActive) && d > 0u);
+                !d2MultiGoldRailBlock && !((gameKneeActive || antiLmhActive) && d > 0u) &&
+                !scrollD2Gated;
             const uint64_t boostBusyMin = (!gThermalLegacy && d == 2) ? 750ull : 900ull;
             if (boostAllowed && busy[d] >= boostBusyMin)
                 want = l.count;
@@ -1835,6 +1864,22 @@ extern "C" int sheng_cpufreq_idle_render_gate_control(int set, int value) {
     if (!set) return (int)__atomic_load_n(&gIdleRenderGate, __ATOMIC_ACQUIRE);
     if (value < 0 || value > 1) return -2;
     __atomic_store_n(&gIdleRenderGate, (uint32_t)value, __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" int sheng_cpufreq_frame_floor_gate_control(int set, int value) {
+    if (gMode < 4) return -1;
+    if (!set) return (int)__atomic_load_n(&gFrameFloorGate, __ATOMIC_ACQUIRE);
+    if (value < 0 || value > 1) return -2;
+    __atomic_store_n(&gFrameFloorGate, (uint32_t)value, __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" int sheng_cpufreq_scroll_d2_boost_gate_control(int set, int value) {
+    if (gMode < 4) return -1;
+    if (!set) return (int)__atomic_load_n(&gScrollD2BoostGate, __ATOMIC_ACQUIRE);
+    if (value < 0 || value > 1) return -2;
+    __atomic_store_n(&gScrollD2BoostGate, (uint32_t)value, __ATOMIC_RELEASE);
     return 0;
 }
 
