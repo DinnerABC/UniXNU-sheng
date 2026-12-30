@@ -413,6 +413,44 @@ static inline unsigned sheng_cpufreq_l3_target_index_ex(
     return top / 3u;
 }
 
+static inline unsigned sheng_cpufreq_l3_target_index_gated(
+    unsigned l3_count,
+    uint8_t l3_mode,
+    uint32_t max_busy_pm,
+    int framing,
+    int boost,
+    int launching,
+    uint32_t gpu_busy_pm,
+    int idle_l3_save,
+    int idle_quiet,
+    unsigned gate)
+{
+    if (!gate) {
+        return sheng_cpufreq_l3_target_index_ex(
+            l3_count, l3_mode, max_busy_pm, framing, boost, gpu_busy_pm, idle_l3_save, idle_quiet);
+    }
+    if (!l3_count) return 0u;
+    const unsigned top = l3_count - 1u;
+    if (l3_mode < SHENG_CPUFREQ_L3_MAX) {
+        return sheng_cpufreq_l3_target_index(l3_count, l3_mode, max_busy_pm, framing);
+    }
+    if (!idle_l3_save || !idle_quiet || boost || framing || launching ||
+        gpu_busy_pm >= 150u || max_busy_pm >= 500u) {
+        return top;
+    }
+    if (gpu_busy_pm >= 50u || max_busy_pm >= 300u) return top / 2u;
+    if (max_busy_pm < 150u && gpu_busy_pm < 30u) return 0u;
+    return top / 3u;
+}
+
+static inline uint32_t sheng_cpufreq_l3_idle_gpu_busy_gated(
+    uint32_t gpu_busy_pm,
+    unsigned gate)
+{
+    if (gate && gpu_busy_pm >= 50u && gpu_busy_pm < 150u) return 49u;
+    return gpu_busy_pm;
+}
+
 typedef struct {
     uint64_t quiet_ns;
     uint8_t  burst_count;
