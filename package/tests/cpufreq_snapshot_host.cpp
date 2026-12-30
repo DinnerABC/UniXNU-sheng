@@ -2790,6 +2790,23 @@ static int brightIdleL3Test() {
     CHECK(sheng_cpufreq_bright_idle_park_control(0, 0) == 1);
     CHECK(sheng_cpufreq_bright_idle_park_control(1, 0) == 0);
     CHECK(sheng_cpufreq_bright_idle_park_control(0, 0) == 0);
+    setup(-1);
+    sheng_bright_save = 1u;
+    CHECK(sheng_cpufreq_bright_idle_park_control(1, 1) == 0);
+    gBusySchedule.assign(232, {40, 40, 40, 40, 40, 40, 40, 40});
+    gSleepCalls = 0;
+    uint32_t parkedMaskBeforeHid = 0;
+    gOnSleepStep = [&](size_t step) {
+        if (step == 230) parkedMaskBeforeHid = gLastRecCoreMask.load();
+        if (step >= 230) native_hid_input_events[6] = native_hid_input_events[6] + 1;
+    };
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    gOnSleepStep = nullptr;
+    CHECK(parkedMaskBeforeHid == 0x07u);
+    CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_ALL);
+    CHECK(lineFor(snapshot(), "version=").find("rec_mask=0xff ") != std::string::npos);
+    CHECK(sheng_cpufreq_bright_idle_park_control(1, 0) == 0);
     char stats[SHENG_CPUFREQ_SNAPSHOT_TEXT];
     const size_t statsLen = sheng_cpufreq_stats_text(stats, sizeof stats);
     CHECK(statsLen > 0 && statsLen < sizeof stats);
