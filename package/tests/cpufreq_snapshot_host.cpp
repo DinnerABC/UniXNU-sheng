@@ -2766,6 +2766,13 @@ static int brightIdleL3Test() {
     CHECK(sheng_cpufreq_idle_render_gate_control(0, 0) == 0);
     CHECK(sheng_cpufreq_idle_render_gate_control(1, 2) == -2 && !gIdleRenderGate);
     CHECK(sheng_cpufreq_idle_render_gate_control(1, 1) == 0 && gIdleRenderGate);
+    char stats[SHENG_CPUFREQ_SNAPSHOT_TEXT];
+    const size_t statsLen = sheng_cpufreq_stats_text(stats, sizeof stats);
+    CHECK(statsLen > 0 && statsLen < sizeof stats);
+    CHECK(std::strncmp(stats, "version=1\n", 10) == 0);
+    CHECK(std::strstr(stats, "mean_state_khz=") != nullptr);
+    CHECK(std::strstr(stats, "cpu_busy_10s_pm=") != nullptr);
+    CHECK(std::strstr(stats, "masks rec=") != nullptr);
     gHostGpuRenderActive.store(true, std::memory_order_relaxed);
     gHostPrimeRole.store(3u, std::memory_order_relaxed);
     sheng_gpu_busy_pm = 450u;
