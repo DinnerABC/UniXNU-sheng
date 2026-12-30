@@ -669,6 +669,7 @@ extern int sheng_display_standby_control(int set, int value) __attribute__((weak
 extern int sheng_panel_power_control(int set, int value) __attribute__((weak_import));
 extern int sheng_panel_power_stats(uint32_t out[8]) __attribute__((weak_import));
 extern int sheng_cpufreq_bright_save_control(int set, int value) __attribute__((weak_import));
+extern int sheng_cpufreq_bright_idle_park_control(int set, int value) __attribute__((weak_import));
 extern int sheng_cpufreq_idle_render_gate_control(int set, int value) __attribute__((weak_import));
 extern int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));
 extern int native_ufs_ah8_control(int set, int value) __attribute__((weak_import));
@@ -844,6 +845,22 @@ static const char d_cpufreq_idle_render_gate[] BDE_DC =
     "Use real render work for idle CPU/L3 gates (0=raw render lease, 1=render work; default 1)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_idle_render_gate, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_cpufreq_idle_render_gate, "I", d_cpufreq_idle_render_gate);
+
+static int unixnu_cpufreq_bright_idle_park SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_cpufreq_bright_idle_park_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_cpufreq_bright_idle_park_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_cpufreq_bright_idle_park_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_cpufreq_bright_idle_park[] BDE_DC =
+    "Bright long-idle E-core scheduling guidance (0=off default, 1=recommend E cores after 2s)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_bright_idle_park, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_cpufreq_bright_idle_park, "I", d_cpufreq_bright_idle_park);
 
 static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
