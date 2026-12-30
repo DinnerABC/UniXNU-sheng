@@ -4,11 +4,11 @@
 
 [companion.unixnu]
 repository = "DinnerABC/UniXNU"
-commit = "2c077d0afa10bb6975dcd082d38fa77037ad1889"
+commit = "908c9b81bb56408ad5494129faacd04363eae689"
 
 [companion.nativemetal]
 repository = "DinnerABC/NativeMetal"
-commit = "e6d71cb29f821ccd7c69ec7173c741fad2f56cb7"
+commit = "79dc81b22e588d57c433f85e0adb7c178d6a769d"
 
 [companion.uefi]
 repository = "UniXNU/uefi-sheng"
