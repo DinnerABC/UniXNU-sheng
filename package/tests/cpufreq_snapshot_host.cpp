@@ -184,6 +184,7 @@ static int gAntiLmhBootArg = -1;
 static int gIdleL3SaveBootArg = -1;
 static int gPanelOffParkBootArg = -1;
 static int gBrightSaveBootArg = -1;
+static int gIdleRenderGateBootArg = -1;
 
 static uint64_t gThermalSampleNsOverride = 0;
 static uint32_t gThermalPeriodMs = 100;
@@ -253,6 +254,12 @@ extern "C" int PE_parse_boot_argn(const char *name, void *out, int size) {
     if (std::strcmp(name, "cpufreq-d0-hid-boost") == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
         if (gD0HidBoostBootArg < 0) return 0;
         const uint32_t v = static_cast<uint32_t>(gD0HidBoostBootArg);
+        std::memcpy(out, &v, sizeof v);
+        return 1;
+    }
+    if (std::strcmp(name, "cpufreq-idle-render-gate") == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
+        if (gIdleRenderGateBootArg < 0) return 0;
+        const uint32_t v = static_cast<uint32_t>(gIdleRenderGateBootArg);
         std::memcpy(out, &v, sizeof v);
         return 1;
     }
@@ -469,6 +476,7 @@ static void cleanup() {
     gAntiLmhBootArg = -1;
     gIdleL3SaveBootArg = -1;
     gPanelOffParkBootArg = -1;
+    gIdleRenderGateBootArg = -1;
     armcpu_cpu_init_completed = 1;
     gRecCoreCalls.store(0u, std::memory_order_relaxed);
     gLastRecCoreMask.store(SHENG_CPU_MASK_ALL, std::memory_order_relaxed);
@@ -2337,7 +2345,7 @@ static int d0HidBoostTest() {
     const unsigned d0L[] = {16, 40, 64, 72, 80, 105};       // 307.2, 768, 1228.8, 1382.4, 1536, 2016 MHz
     const unsigned d1L[] = {26, 73, 114, 121, 128, 146};    // 499.2, 1401.6, 2188.8, 2323.2, 2457.6, 2803.2 MHz
     const unsigned d2L[] = {44, 78, 116, 134, 145, 154};    // 844.8, 1497.6, 2227.2, 2572.8, 2784, 2956.8 MHz
-    auto setup = [&](int d0HidArg = -1) {
+    auto setup = [&](int d0HidArg = -1, int idleGateArg = -1) {
         cleanup();
         initWindows();
         for (unsigned i = 0; i < 6; ++i) gWindows[0][0x100 / 4 + i] = lutRow(d0L[i]);
@@ -2363,6 +2371,7 @@ static int d0HidBoostTest() {
         gAdrenoSubmitExtra = 0;
         gIncrementSubmitOnSleep = false;
         gD0HidBoostBootArg = d0HidArg;
+        gIdleRenderGateBootArg = idleGateArg;
         gHostGpuRenderActive.store(false, std::memory_order_relaxed);
         gHostPrimeRole.store(0u, std::memory_order_relaxed);
         sheng_gpu_busy_pm = 0u;
@@ -2406,8 +2415,24 @@ static int d0HidBoostTest() {
     r = runIdleWithClick(false, 10, 4);
     CHECK(r[0] == 768000 && r[3] == 1u && r[1] == 1536000);
 
-    // 3. Active GPU render (gaming: active_gpu_render=true): d0 MUST NOT lift (stays 768 MHz), d1 still boosts.
+    // 3. Active GPU render (gaming): real framing + GPU busy keep d0 at 768 MHz, d1 still boosts.
     setup();
+    gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 450u;
+    gHostPrimeRole.store(3u, std::memory_order_relaxed);
+    gIncrementSubmitOnSleep = true;
+    r = runIdleWithClick(true, 10, 4);
+    gIncrementSubmitOnSleep = false;
+    CHECK(r[0] == 768000 && r[3] == 1u && r[1] == 768000 && r[2] == 2803200);
+
+    // 3b. A render lease without real frames is idle: the desktop HID boost is allowed.
+    setup();
+    gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+    r = runIdleWithClick(true, 10, 4);
+    CHECK(r[0] == 768000 && r[3] == 1u && r[1] == 1536000 && r[2] == 2803200);
+
+    // 3c. Boot-arg rollback: a render lease without frames suppresses the E boost again.
+    setup(-1, 0);
     gHostGpuRenderActive.store(true, std::memory_order_relaxed);
     r = runIdleWithClick(true, 10, 4);
     CHECK(r[0] == 768000 && r[3] == 1u && r[1] == 768000 && r[2] == 2803200);
@@ -2672,8 +2697,18 @@ static int brightIdleL3Test() {
     // 4. Active GPU render (gaming) holds full 1708.8 MHz even if CPU happens to be quiet.
     setup(-1);
     gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+    gHostPrimeRole.store(3u, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 450u;
+    gIncrementSubmitOnSleep = true;
     text = runN({50, 50, 50, 50, 50, 50, 50, 50}, 24);
+    gIncrementSubmitOnSleep = false;
     CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1708800);
+
+    // 4b. A render lease without real frames is idle: L3 can drop to 300 MHz.
+    setup(-1);
+    gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+    text = runN({50, 50, 50, 50, 50, 50, 50, 50}, 24);
+    CHECK(field(lineFor(text, "l3 "), "vote_khz") == 300000);
 
     // 5. High Power mode holds full 1708.8 MHz even when completely idle.
     setup(-1);

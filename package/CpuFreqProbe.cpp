@@ -329,6 +329,7 @@ bool gThermalLegacy = false;
 bool gEShedEnabled = true;
 unsigned gGoldShedMode = 1u;
 bool gD2ShedTurbo = false;
+bool gIdleRenderGate = true;
 uint32_t gAppliedRecMask = SHENG_CPU_MASK_ALL;
 volatile uint32_t gAppliedPsciParkedMask = 0u;
 uint32_t gD1LmhCapKHz = 2323200u;
@@ -403,6 +404,7 @@ struct CpuSnapshot {
     uint64_t sequence, sampleNs, intervalNs;
     uint32_t mode, busyValid, flags, cpuBusyPm[kCpus];
     uint32_t powerMode, panelOff, thermalLevel, chargePct, scene, launches;
+    uint32_t gpuBusyPm, renderFraming, idleRenderGate;
     DomainSnapshot domain[3];
     L3Snapshot l3;
     MemBcmSnapshot memBcm;
@@ -1243,6 +1245,12 @@ void governorThread(void *, wait_result_t) {
                 &renderWorkloadSt, framing ? 1 : 0, hasGpuRender ? 1 : 0,
                 primeIsRender ? 1 : 0, gpuBusyPm) != 0;
         }
+        // The render lease can pin P/L3 at idle. Gate idle savings on actual
+        // render work. Interaction, framing and boost still ramp independently.
+        const bool idleRenderActive = gIdleRenderGate ? renderFraming : hasGpuRender;
+        gSnapshot.gpuBusyPm = gpuBusyPm;
+        gSnapshot.renderFraming = renderFraming ? 1u : 0u;
+        gSnapshot.idleRenderGate = gIdleRenderGate ? 1u : 0u;
         const int gameKneeAllow = (!gThermalLegacy && gGameKneeEnabled && !panelOff && powerMode != SHENG_PM_LOW_POWER) ? 1 : 0;
         const bool gameKneeActive = sheng_game_knee_update(
             &gameKneeSt, gameKneeAllow, (hasRenderTelemetry && renderFraming) ? 1 : 0,
@@ -1273,7 +1281,7 @@ void governorThread(void *, wait_result_t) {
         const uint32_t brightSave = __atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE);
         brightQuiet = sheng_cpufreq_bright_quiet_step(
             &brightQuietNs, &brightBurstCount, ns, brightSave, panelOff ? 1u : 0u, powerMode,
-            boost ? 1 : 0, framing ? 1 : 0, hasGpuRender ? 1 : 0, gpuBusyPm, maxBusyPm, sumBusyPm) != 0;
+            boost ? 1 : 0, framing ? 1 : 0, idleRenderActive ? 1 : 0, gpuBusyPm, maxBusyPm, sumBusyPm) != 0;
         const uint32_t effEFloorKHz = sheng_cpufreq_effective_e_floor_khz_ex(
             gEFloorKHz, panelOff, gPanelOffSave ? 1u : 0u, brightSave, brightQuiet ? 1 : 0);
         for (unsigned d = 0; d < 3; ++d) {
@@ -1337,7 +1345,7 @@ void governorThread(void *, wait_result_t) {
                     while (want < effMax && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[effMax] * SHENG_CPUFREQ_LPM_HID_PCT) ++want;
                 } else if (sheng_cpufreq_use_p_quiet_floor(
                                policy.allow_quiet_floor, brightSave, framing ? 1 : 0, boost ? 1 : 0,
-                               hasGpuRender ? 1 : 0, busy[d], quietNs[d])) {
+                               idleRenderActive ? 1 : 0, busy[d], quietNs[d])) {
                     while (want < effMax && l.khz[want] * 2 < l.khz[effMax]) ++want;
                 }
             } else {
@@ -1349,7 +1357,7 @@ void governorThread(void *, wait_result_t) {
                 // so synchronous XPC daemons (cfprefsd/lsd/tccd/runningboardd) do not stall ExtensionKit/UI clicks.
                 // Suppressed during active GPU render (gaming), LPM, panel-off, or thermal pressure.
                 if (gD0HidBoost && boost && policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL &&
-                    !hasGpuRender && !panelOff && effPressure == 0u && powerMode == SHENG_PM_AUTO) {
+                    !idleRenderActive && !panelOff && effPressure == 0u && powerMode == SHENG_PM_AUTO) {
                     while (want < effMax && (uint64_t)l.khz[want] * 100ull < (uint64_t)l.khz[effMax] * 75ull) ++want;
                 }
             }
@@ -1473,7 +1481,7 @@ void governorThread(void *, wait_result_t) {
             const int l3IdleSave = (gIdleL3Save && powerMode == SHENG_PM_AUTO) ? 1 : 0;
             const int l3IdleQuiet = sheng_cpufreq_l3_idle_step(
                 &l3IdleSt, ns, panelOff ? 1u : 0u, powerMode,
-                boost ? 1 : 0, framing ? 1 : 0, hasGpuRender ? 1 : 0,
+                boost ? 1 : 0, framing ? 1 : 0, idleRenderActive ? 1 : 0,
                 gpuBusyPm, maxBusyPm, sumBusyPm);
             if (!l3Ready) {
                 buildL3Levels();
@@ -1638,7 +1646,7 @@ extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
     const uint32_t goldShed = (recMask == SHENG_CPU_MASK_SHED_A710_2) ? 2u :
         ((recMask == SHENG_CPU_MASK_SHED_A710_1) ? 1u : 0u);
     static const char kFmtVer[] CF_RO_CONST =
-        "version=1 available=%u sequence=%llu sample_ns=%llu age_ns=%llu interval_ns=%llu mode=%u busy_valid=%u touch_boost=%u frame_floor=%u boost_enabled=%u power_mode=%u panel_off=%u thermal_level=%u gold_shed=%u rec_mask=0x%x panel_park=%u bright_save=%u charge_cap_pct=%u scene=%u launches=%u renderer=%u eligible=%u prime=%u ui_main=%u video_seen=%llu\n";
+        "version=1 available=%u sequence=%llu sample_ns=%llu age_ns=%llu interval_ns=%llu mode=%u busy_valid=%u touch_boost=%u frame_floor=%u boost_enabled=%u power_mode=%u panel_off=%u thermal_level=%u gold_shed=%u rec_mask=0x%x panel_park=%u bright_save=%u charge_cap_pct=%u scene=%u launches=%u gpu_busy_pm=%u render_framing=%u idle_render_gate=%u renderer=%u eligible=%u prime=%u ui_main=%u video_seen=%llu\n";
     static const char kFmtDom[] CF_RO_CONST =
         "d%u cpus=%s cores=%s mapped=%u enabled=%u ready=%u state_khz=%u vote_khz=%u vote_valid=%u busy_pm=%u lut_min_khz=%u lut_max_khz=%u min_khz=%u max_khz=%u boost_khz=%u boost_active=%u\n";
     static const char kFmtL3[] CF_RO_CONST =
@@ -1653,6 +1661,7 @@ extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
         s.sequence != 0, (unsigned long long)s.sequence, (unsigned long long)s.sampleNs,
         (unsigned long long)ageNs, (unsigned long long)s.intervalNs, s.mode, s.busyValid, s.flags & 1, (s.flags >> 1) & 1, gBoostEnabled ? 1u : 0u,
         s.powerMode, s.panelOff, s.thermalLevel, goldShed, recMask, __atomic_load_n(&gPanelOffParkMode, __ATOMIC_ACQUIRE), __atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE), s.chargePct, s.scene, s.launches,
+        s.gpuBusyPm, s.renderFraming, s.idleRenderGate,
         sheng_ui_dispatch ? __atomic_load_n(&sheng_ui_dispatch[0], __ATOMIC_RELAXED) : 0u,
         sheng_ui_dispatch ? __atomic_load_n(&sheng_ui_dispatch[1], __ATOMIC_RELAXED) : 0u,
         sheng_ui_dispatch ? __atomic_load_n(&sheng_ui_dispatch[2], __ATOMIC_RELAXED) : 0u,
@@ -1802,12 +1811,15 @@ extern "C" void sheng_cpufreq_probe(void) {
     PE_parse_boot_argn("cpufreq-e-shed", &eShedEn, sizeof(eShedEn));
     PE_parse_boot_argn("edge-gold-lmh-shed", &goldShedEn, sizeof(goldShedEn));
     PE_parse_boot_argn("cpufreq-d2-shed-turbo", &d2ShedTurbo, sizeof(d2ShedTurbo));
+    unsigned idleRenderGate = 1;
+    PE_parse_boot_argn("cpufreq-idle-render-gate", &idleRenderGate, sizeof(idleRenderGate));
     uint32_t d1LmhCapMHz = 0;
     const bool haveD1CapArg = PE_parse_boot_argn("cpufreq-d1-lmh-cap", &d1LmhCapMHz, sizeof(d1LmhCapMHz));
     gThermalLegacy = (thermalLegacy != 0);
     gEShedEnabled = (eShedEn != 0);
     gGoldShedMode = goldShedEn > 3u ? 3u : goldShedEn;
     gD2ShedTurbo = (d2ShedTurbo != 0);
+    gIdleRenderGate = (idleRenderGate != 0);
     if (!haveD1CapArg) {
         gD1LmhCapKHz = 2323200u;
     } else if (d1LmhCapMHz == 0) {
