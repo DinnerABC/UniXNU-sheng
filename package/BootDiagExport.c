@@ -1508,6 +1508,22 @@ extern volatile uint32_t native_adreno_maint_scoped __attribute__((weak_import))
 extern volatile uint32_t native_adreno_impw_seed_skip __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs_extra[5] __attribute__((weak_import));
+extern int native_gpu_touch_boost_control(int set, uint32_t value) __attribute__((weak_import));
+static int unixnu_gpu_touch_boost_ms SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&native_gpu_touch_boost_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = native_gpu_touch_boost_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return native_gpu_touch_boost_control(1, (uint32_t)value) < 0 ? EINVAL : 0;
+}
+static const char d_gpu_touch_boost_ms[] BDE_DC =
+    "GPU DCVS touch boost hold in milliseconds (0=off default, valid 0..5000)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_gpu_touch_boost_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_gpu_touch_boost_ms, "I", d_gpu_touch_boost_ms);
 extern volatile uint32_t native_gpu_llcc[16] __attribute__((weak_import));
 extern volatile uint32_t sheng_edge_cross_type_steals[2] __attribute__((weak_import));
 extern volatile uint32_t sheng_edge_idle_beside_excess[2] __attribute__((weak_import));
