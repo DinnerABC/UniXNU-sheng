@@ -329,7 +329,7 @@ bool gThermalLegacy = false;
 bool gEShedEnabled = true;
 unsigned gGoldShedMode = 1u;
 bool gD2ShedTurbo = false;
-bool gIdleRenderGate = true;
+uint32_t gIdleRenderGate = 1u;
 uint32_t gAppliedRecMask = SHENG_CPU_MASK_ALL;
 volatile uint32_t gAppliedPsciParkedMask = 0u;
 uint32_t gD1LmhCapKHz = 2323200u;
@@ -1247,10 +1247,11 @@ void governorThread(void *, wait_result_t) {
         }
         // The render lease can pin P/L3 at idle. Gate idle savings on actual
         // render work. Interaction, framing and boost still ramp independently.
-        const bool idleRenderActive = gIdleRenderGate ? renderFraming : hasGpuRender;
+        const uint32_t idleGateOn = __atomic_load_n(&gIdleRenderGate, __ATOMIC_ACQUIRE) != 0u;
+        const bool idleRenderActive = idleGateOn ? renderFraming : hasGpuRender;
         gSnapshot.gpuBusyPm = gpuBusyPm;
         gSnapshot.renderFraming = renderFraming ? 1u : 0u;
-        gSnapshot.idleRenderGate = gIdleRenderGate ? 1u : 0u;
+        gSnapshot.idleRenderGate = idleGateOn ? 1u : 0u;
         const int gameKneeAllow = (!gThermalLegacy && gGameKneeEnabled && !panelOff && powerMode != SHENG_PM_LOW_POWER) ? 1 : 0;
         const bool gameKneeActive = sheng_game_knee_update(
             &gameKneeSt, gameKneeAllow, (hasRenderTelemetry && renderFraming) ? 1 : 0,
@@ -1745,6 +1746,14 @@ extern "C" int sheng_cpufreq_bright_save_control(int set, int value) {
     return 0;
 }
 
+extern "C" int sheng_cpufreq_idle_render_gate_control(int set, int value) {
+    if (gMode < 4) return -1;
+    if (!set) return (int)__atomic_load_n(&gIdleRenderGate, __ATOMIC_ACQUIRE);
+    if (value < 0 || value > 1) return -2;
+    __atomic_store_n(&gIdleRenderGate, (uint32_t)value, __ATOMIC_RELEASE);
+    return 0;
+}
+
 extern "C" void sheng_cpufreq_probe(void) {
     unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 200, frameMs = 120, framePct = 60, primeFramePct = 75, hidBoost = 1;
     unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
@@ -1819,7 +1828,7 @@ extern "C" void sheng_cpufreq_probe(void) {
     gEShedEnabled = (eShedEn != 0);
     gGoldShedMode = goldShedEn > 3u ? 3u : goldShedEn;
     gD2ShedTurbo = (d2ShedTurbo != 0);
-    gIdleRenderGate = (idleRenderGate != 0);
+    __atomic_store_n(&gIdleRenderGate, idleRenderGate != 0 ? 1u : 0u, __ATOMIC_RELEASE);
     if (!haveD1CapArg) {
         gD1LmhCapKHz = 2323200u;
     } else if (d1LmhCapMHz == 0) {

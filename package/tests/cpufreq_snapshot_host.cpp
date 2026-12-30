@@ -2760,6 +2760,12 @@ static int brightIdleL3Test() {
     CHECK(field(lineFor(text, "l3 "), "vote_khz") == 300000);
     text = runN({10, 10, 10, 500, 10, 10, 10, 10}, 1);
     CHECK(field(lineFor(text, "l3 "), "vote_khz") == 1708800);
+    gIdleRenderGate = 1u;
+    CHECK(sheng_cpufreq_idle_render_gate_control(0, 0) == 1);
+    CHECK(sheng_cpufreq_idle_render_gate_control(1, 0) == 0 && !gIdleRenderGate);
+    CHECK(sheng_cpufreq_idle_render_gate_control(0, 0) == 0);
+    CHECK(sheng_cpufreq_idle_render_gate_control(1, 2) == -2 && !gIdleRenderGate);
+    CHECK(sheng_cpufreq_idle_render_gate_control(1, 1) == 0 && gIdleRenderGate);
     gHostGpuRenderActive.store(true, std::memory_order_relaxed);
     gHostPrimeRole.store(3u, std::memory_order_relaxed);
     sheng_gpu_busy_pm = 450u;
