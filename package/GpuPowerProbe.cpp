@@ -2785,6 +2785,16 @@ extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
 void sheng_gpu_note_display_wait(void);
 }
+static volatile uint32_t gGpuTouchBoostMs = 0u;
+
+extern "C" int native_gpu_touch_boost_control(int set, uint32_t value) {
+    if (set) {
+        if (value > 5000u) return -1;
+        __atomic_store_n(&gGpuTouchBoostMs, value, __ATOMIC_RELEASE);
+    }
+    return (int)__atomic_load_n(&gGpuTouchBoostMs, __ATOMIC_ACQUIRE);
+}
+
 uint64_t gDcvsLastDisplayWait = 0, gDcvsPendingDisplayWait = 0;
 uint32_t gDcvsArmed = 0;
 bool gDcvsDisplayWake = true;
@@ -2938,8 +2948,9 @@ void gpuDcvsThread(void *, wait_result_t) {
     uint64_t spanBusy[kGpuSpanMax] = {}, spanNs[kGpuSpanMax] = {}, spanWork[kGpuSpanMax] = {}, kept[kGpuKeep] = {};
     unsigned spanAt = 0, keptAt = 0, spanActive = 0;
     uint32_t seen = 0, seenBusy = 0, seenFaint = 0, seenRing = 0, longestUs = 0, longestMHz = 0;
-    uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
-    nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 0) * 1000000, &boostAbs);
+    uint64_t touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
+    const uint32_t bootTouchBoostMs = bootArg("gpu-dcvs-boost-ms", 0);
+    __atomic_store_n(&gGpuTouchBoostMs, bootTouchBoostMs > 5000u ? 5000u : bootTouchBoostMs, __ATOMIC_RELEASE);
     nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
     static const char kArgHidBoost[] GP_RO_CONST = "gpu-dcvs-hid-boost";
     const bool hidBoost = bootArg(kArgHidBoost, 0) != 0;
@@ -3066,6 +3077,9 @@ void gpuDcvsThread(void *, wait_result_t) {
         const uint32_t nowHid = hidActivity();
         if (nowHid != hidCount) {
             hidCount = nowHid;
+            const uint32_t touchBoostMs = __atomic_load_n(&gGpuTouchBoostMs, __ATOMIC_ACQUIRE);
+            uint64_t boostAbs = 0;
+            if (touchBoostMs) nanoseconds_to_absolutetime((uint64_t)touchBoostMs * 1000000ull, &boostAbs);
             if (boostAbs && cfg.allow_boost) {
                 if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
                 touchEnd = t + boostAbs;
