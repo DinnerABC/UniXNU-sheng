@@ -511,9 +511,7 @@ static void test_charge_headroom(void) {
     in.max_level = 15;
     sheng_ct_step(&st, &in, &out);
     CHECK(out.virtual_mc == 38750 && out.thermal_level == 9u);
-    CHECK(sheng_ct_cpu_pct(1,0,0,&out) == 75u);
-    CHECK(!sheng_ct_cpu_pct(0,0,0,&out) && !sheng_ct_cpu_pct(1,1,0,&out));
-    CHECK(!sheng_ct_cpu_pct(1,0,1,&out));
+    CHECK(sheng_ct_cpu_pct(1,0,0,&out) == 0u);
     in.board_valid = 0u;
     for (int i = 0; i < 2; ++i) {
         sheng_ct_step(&st, &in, &out);
@@ -521,16 +519,28 @@ static void test_charge_headroom(void) {
     }
     sheng_ct_step(&st, &in, &out);
     CHECK(out.virtual_mc == 33700 && out.thermal_level == 7u);
-    CHECK(sheng_ct_cpu_pct(1,0,0,&out) == 85u);
+    CHECK(sheng_ct_cpu_pct(1,0,0,&out) == 0u);
     in.battery_mc = 37500;
     sheng_ct_step(&st, &in, &out);
-    CHECK(sheng_ct_cpu_pct(1,0,0,&out) == 80u);
+    CHECK(out.thermal_level == 8u);
+    CHECK(sheng_ct_cpu_pct(1,0,0,&out) == 0u);
     in.battery_mc = 31500;
     sheng_ct_step(&st, &in, &out);
-    CHECK(sheng_ct_cpu_pct(1,0,0,&out) == 92u);
+    CHECK(out.thermal_level == 3u);
+    CHECK(sheng_ct_cpu_pct(1,0,0,&out) == 0u);
     in.external = 0;
     sheng_ct_step(&st, &in, &out);
     CHECK(!sheng_ct_cpu_pct(1,0,0,&out));
+
+    const unsigned expected[] = {0,0,0,0,0,0,0,0,0,0,0,95,95,90,85,80};
+    out.virtual_mc = 38750;
+    out.profile = SHENG_CT_PROFILE_NORMAL;
+    for (unsigned level = 0; level <= 15u; ++level) {
+        out.thermal_level = level;
+        CHECK(sheng_ct_cpu_pct(1,0,0,&out) == expected[level]);
+    }
+    CHECK(!sheng_ct_cpu_pct(0,0,0,&out) && !sheng_ct_cpu_pct(1,1,0,&out));
+    CHECK(!sheng_ct_cpu_pct(1,0,1,&out));
 }
 
 int main(void) {

@@ -323,16 +323,17 @@ static inline int sheng_ct_budget_only(const ShengCtInput *in, const ShengCtOutp
         !out->usb_hot && in->usb_mc < 60000;
 }
 
-/* Reserve thermal headroom for charging without changing any ADSP current limits.
- * Zero leaves the governor unchanged. Use the existing monitor hysteresis. */
+/* Normal charging temperatures leave the CPU uncapped. Only high charging
+ * thermal levels add a mild CPU backstop after charge-current control.
+ * Hardware, JEITA and USB limits remain unchanged. */
 static inline uint32_t sheng_ct_cpu_pct(int charging, int full, int panel_off, const ShengCtOutput *out)
 {
     if (!charging || full || panel_off || out->profile != SHENG_CT_PROFILE_NORMAL ||
-        out->virtual_mc == SHENG_CT_TEMP_NONE || out->thermal_level < 3u) return 0u;
-    if (out->thermal_level >= 9u) return 75u;
-    if (out->thermal_level >= 8u) return 80u;
-    if (out->thermal_level >= 7u) return 85u;
-    return 92u;
+        out->virtual_mc == SHENG_CT_TEMP_NONE || out->thermal_level < 11u) return 0u;
+    if (out->thermal_level >= 15u) return 80u;
+    if (out->thermal_level >= 14u) return 85u;
+    if (out->thermal_level >= 13u) return 90u;
+    return 95u;
 }
 
 /* Advance charging thermal controller by one tick (2 s while externally powered). */
