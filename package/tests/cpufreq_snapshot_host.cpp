@@ -2844,6 +2844,45 @@ static int brightIdleL3Test() {
         CHECK(sheng_cpufreq_scroll_d2_boost_gate_control(0, 0) == savedScrollD2Gate);
     }
     {
+        const int savedL3Gate = sheng_cpufreq_l3_gate_control(0, 0);
+        CHECK(savedL3Gate == 0);
+        CHECK(sheng_cpufreq_l3_gate_control(1, -1) == -2);
+        CHECK(sheng_cpufreq_l3_gate_control(1, 2) == -2);
+        CHECK(sheng_cpufreq_l3_gate_control(0, 0) == 0);
+        CHECK(sheng_cpufreq_l3_gate_control(1, 1) == 0);
+        CHECK(sheng_cpufreq_l3_gate_control(0, 0) == 1);
+        const unsigned cnt = 13u, top = cnt - 1u;
+        const uint32_t gpuCases[] = {0u, 29u, 30u, 49u, 50u, 56u, 149u, 150u, 1000u};
+        const uint32_t cpuCases[] = {0u, 149u, 150u, 299u, 300u, 499u, 500u, 1000u};
+        for (uint32_t g : gpuCases) {
+            for (uint32_t c : cpuCases) {
+                for (unsigned flags = 0u; flags < 16u; ++flags) {
+                    const int save = (flags & 1u) != 0u;
+                    const int quiet = (flags & 2u) != 0u;
+                    const int boost = (flags & 4u) != 0u;
+                    const int frame = (flags & 8u) != 0u;
+                    CHECK(sheng_cpufreq_l3_target_index_gated(
+                        cnt, SHENG_CPUFREQ_L3_MAX, c, frame, boost, 0, g, save, quiet, 0u) ==
+                        sheng_cpufreq_l3_target_index_ex(
+                        cnt, SHENG_CPUFREQ_L3_MAX, c, frame, boost, g, save, quiet));
+                }
+            }
+        }
+        // Gate 1: moderate GPU busy (50..149) maps to mid-step top/2 instead of slamming to top.
+        CHECK(sheng_cpufreq_l3_idle_gpu_busy_gated(56u, 0u) == 56u);
+        CHECK(sheng_cpufreq_l3_idle_gpu_busy_gated(56u, 1u) == 49u);
+        CHECK(sheng_cpufreq_l3_idle_gpu_busy_gated(149u, 1u) == 49u);
+        CHECK(sheng_cpufreq_l3_idle_gpu_busy_gated(150u, 1u) == 150u);
+        CHECK(sheng_cpufreq_l3_target_index_gated(cnt, SHENG_CPUFREQ_L3_MAX, 40u, 0, 0, 0, 56u, 1, 1, 1u) == top / 2u);
+        CHECK(sheng_cpufreq_l3_target_index_gated(cnt, SHENG_CPUFREQ_L3_MAX, 40u, 0, 0, 0, 150u, 1, 1, 1u) == top);
+        CHECK(sheng_cpufreq_l3_target_index_gated(cnt, SHENG_CPUFREQ_L3_MAX, 40u, 0, 0, 1, 56u, 1, 1, 1u) == top);
+        CHECK(sheng_cpufreq_l3_target_index_gated(cnt, SHENG_CPUFREQ_L3_MAX, 40u, 0, 1, 0, 56u, 1, 1, 1u) == top);
+        CHECK(sheng_cpufreq_l3_target_index_gated(cnt, SHENG_CPUFREQ_L3_MAX, 500u, 0, 0, 0, 56u, 1, 1, 1u) == top);
+        CHECK(sheng_cpufreq_l3_target_index_gated(cnt, SHENG_CPUFREQ_L3_MAX, 40u, 0, 0, 0, 20u, 1, 1, 1u) == 0u);
+        CHECK(sheng_cpufreq_l3_gate_control(1, savedL3Gate) == 0);
+        CHECK(sheng_cpufreq_l3_gate_control(0, 0) == savedL3Gate);
+    }
+    {
         const uint64_t hold = SHENG_CPUFREQ_BRIGHT_PARK_HOLD_NS;
         CHECK(hold == UINT64_C(2000000000));
         CHECK(sheng_cpufreq_bright_idle_rec_mask(0u, 1u, hold, 0u, 0, 1) == 0xffu);
