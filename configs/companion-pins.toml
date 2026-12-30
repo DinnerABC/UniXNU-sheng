@@ -4,7 +4,7 @@
 
 [companion.unixnu]
 repository = "DinnerABC/UniXNU"
-commit = "908c9b81bb56408ad5494129faacd04363eae689"
+commit = "93723b30026b900f14c9d534ebcfd9790fc3b88c"
 
 [companion.nativemetal]
 repository = "DinnerABC/NativeMetal"
