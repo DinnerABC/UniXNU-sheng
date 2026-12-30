@@ -4,7 +4,7 @@
 
 属于 [UniXNU](https://github.com/UniXNU/UniXNU)。小米平板 6S Pro 12.4 (`sheng`, SM8550)，基于 [UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common)。
 
-个人分支沿用 v0 分离载荷和独立 unixnu 分区。保留原厂音频、BLC2、chg5 充电限制、前台调度、内核笔（`touch-pen=4`）和上游 NativeTouchID 服务。手写笔 App 独立维护。指纹解锁和笔低延迟仍待实机验证。
+个人分支沿用 v0 分离载荷和独立 unixnu 分区。保留原厂音频、BLC2、chg5 充电限制、前台调度、内核笔（`touch-pen=4`）和上游 NativeTouchID 服务。待机 CPU/L3 门控改用持续渲染工作而不是原始 GPU 渲染租约（`cpufreq-idle-render-gate` 默认 1）。手写笔 App 独立维护。指纹解锁和笔低延迟仍待实机验证。
 
 个人版 Metal 4 使用 [DinnerABC/NativeMetal](https://github.com/DinnerABC/NativeMetal/tree/personal/sheng-macos)。同步上游后，在 `configs/companion-pins.toml` 同步更新 Core 和 NativeMetal 提交，再运行 `python3 scripts/check-companion-pins.py`。
 

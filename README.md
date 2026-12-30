@@ -21,7 +21,7 @@ Never initialize Data when updating an existing installation.
 - Set `SHENG_BLC2=1` for the personal KTZ8866 curve. The slider stays lit at zero while lid and display power events can still blank the panel. Upstream brightness stays available without the flag.
 - Focus Pen (`touch-pen=4`) uses a separate app. NativeTouchID (`fingerprint=1`) uses the upstream sheng-biometricd overlay.
 
-The installed profile keeps the chg5 charging limits and foreground scheduling. Fingerprint unlock and stylus latency still need device verification.
+The installed profile keeps the chg5 charging limits and foreground scheduling. Idle CPU/L3 gates use sustained render work instead of the raw GPU render lease; `cpufreq-idle-render-gate` defaults to 1. Fingerprint unlock and stylus latency still need device verification.
 
 Target: **macOS 27.3 (`26C5035r`)** (16K CPU / 4K GPU hybrid, `NativeMetal`).
 iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
