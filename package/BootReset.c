@@ -47,9 +47,20 @@ static int platform_power_invoke(uint32_t fid) {
   IOLog("[power] PSCI %x returned %lld\n", fid, (long long)status);
   return -1;
 }
+int boot_reset_mark_bootloader(char *text, unsigned cap);
+
 static int platform_halt_restart(unsigned type) {
   IOLog("[power] platform request %u off=%d reset=%d\n", type,
         platform_off_available, platform_reset_available);
+
+  /* Normal restart requests fastboot for this reset only.
+   * A subsequent fastboot reboot boots the system normally. */
+  if (type == kPERestartCPU && platform_reset_available) {
+    char text[256] = {0};
+    const int result = boot_reset_mark_bootloader(text, sizeof text);
+    IOLog("[power] restart fastboot mark result=%d %s\n", result, text);
+  }
+
   return boot_power_dispatch(type, platform_off_available, platform_reset_available,
                              platform_power_invoke);
 }
