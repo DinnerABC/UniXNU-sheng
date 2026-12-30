@@ -677,6 +677,28 @@ extern volatile uint32_t sheng_wifi_sleep_off_enabled __attribute__((weak_import
 extern volatile uint32_t sheng_wifi_sleep_stats[6] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_ifpc[12] __attribute__((weak_import));
 extern int armcpu_stats_row(unsigned idx, char *buf, size_t cap) __attribute__((weak_import));
+
+static int unixnu_armcpu_stats SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&armcpu_stats_row) return ENOTSUP;
+  const size_t capacity = 20 * 257;
+  char *text = IOMallocData(capacity);
+  if (!text) return ENOMEM;
+  size_t length = 0;
+  for (unsigned ci = 0; ci < 20; ++ci) {
+    const int n = armcpu_stats_row(ci, text + length, 256);
+    if (n <= 0) break;
+    length += n < 256 ? (size_t)n : 255;
+    if (length < capacity) text[length++] = '\n';
+  }
+  const int error = SYSCTL_OUT(req, text, length);
+  IOFreeData(text, capacity);
+  return error;
+}
+static const char d_armcpu_stats[] __attribute__((unused, section("__DATA_CONST,__const"))) =
+    "ARM CPU and PSCI powerdown statistics";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_armcpu_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_armcpu_stats, "A", d_armcpu_stats);
 extern volatile uint32_t armcpu_sleep_deep[8] __attribute__((weak_import));
 extern volatile int32_t boot_reset_wdt_sleep[3] __attribute__((weak_import));
 extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
