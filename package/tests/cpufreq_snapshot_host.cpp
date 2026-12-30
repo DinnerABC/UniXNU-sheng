@@ -2262,7 +2262,9 @@ static int desktopFramingNoChokeTest() {
     };
 
     // 1. Pure WindowServer desktop framing (has_gpu_render=0) with 8 saturated cores (post-login app restore):
-    //    frame_floor stays active, yet cpu6 MUST NOT park and d0/d1 MUST stay full 2016 / 2803.2 MHz!
+    //    frame_floor stays active under legacy gate=0, yet cpu6 MUST NOT park and d0/d1 MUST stay full 2016 / 2803.2 MHz!
+    const uint32_t savedDeskFrameGate = gFrameFloorGate;
+    gFrameFloorGate = 0u;
     setup();
     gHostGpuRenderActive.store(false, std::memory_order_relaxed);
     gHostPrimeRole.store(2u, std::memory_order_relaxed);
@@ -2292,6 +2294,7 @@ static int desktopFramingNoChokeTest() {
     CHECK(gRecCoreCalls.load() == 0u);
     CHECK(field(lineFor(text, "d0 "), "vote_khz") == 2016000);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
+    gFrameFloorGate = savedDeskFrameGate;
 
     // 3. Sustained CPU-bound 3D game (has_gpu_render=1, low GPU busy 100 pm, sustained Prime role==3):
     //    engages renderFraming after 5 framing ticks (+8 ticks unclipped 64 ms d0 downHoldNs) ->
@@ -2773,7 +2776,7 @@ static int brightIdleL3Test() {
     CHECK(sheng_cpufreq_idle_render_gate_control(1, 1) == 0 && gIdleRenderGate);
     {
         const int savedFrameFloorGate = sheng_cpufreq_frame_floor_gate_control(0, 0);
-        CHECK(savedFrameFloorGate == 0);
+        CHECK(savedFrameFloorGate == 1);
         // Gate 0 preserves the legacy raw-framing floor.
         CHECK(sheng_cpufreq_frame_floor_gate_control(1, 0) == 0);
         CHECK(sheng_cpufreq_frame_floor_gate_control(0, 0) == 0);
@@ -2845,9 +2848,11 @@ static int brightIdleL3Test() {
     }
     {
         const int savedL3Gate = sheng_cpufreq_l3_gate_control(0, 0);
-        CHECK(savedL3Gate == 0);
+        CHECK(savedL3Gate == 1);
         CHECK(sheng_cpufreq_l3_gate_control(1, -1) == -2);
         CHECK(sheng_cpufreq_l3_gate_control(1, 2) == -2);
+        CHECK(sheng_cpufreq_l3_gate_control(0, 0) == 1);
+        CHECK(sheng_cpufreq_l3_gate_control(1, 0) == 0);
         CHECK(sheng_cpufreq_l3_gate_control(0, 0) == 0);
         CHECK(sheng_cpufreq_l3_gate_control(1, 1) == 0);
         CHECK(sheng_cpufreq_l3_gate_control(0, 0) == 1);

@@ -864,7 +864,7 @@ static int unixnu_cpufreq_frame_floor_gate SYSCTL_HANDLER_ARGS {
   return sheng_cpufreq_frame_floor_gate_control(1, value) < 0 ? EINVAL : 0;
 }
 static const char d_cpufreq_frame_floor_gate[] BDE_DC =
-    "Gate CPU frame floor on panel-on render work or interaction (0=any GPU submit, 1=gated; default 0)";
+    "Gate CPU frame floor on panel-on render work or interaction (0=any GPU submit, 1=gated; default 1)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_frame_floor_gate, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_cpufreq_frame_floor_gate, "I", d_cpufreq_frame_floor_gate);
 
@@ -896,7 +896,7 @@ static int unixnu_cpufreq_l3_gate SYSCTL_HANDLER_ARGS {
   return sheng_cpufreq_l3_gate_control(1, value) < 0 ? EINVAL : 0;
 }
 static const char d_cpufreq_l3_gate[] BDE_DC =
-    "Gate L3 top frequency on applyFrameFloor and higher GPU busy (0=off default, 1=on)";
+    "Gate L3 top frequency on applyFrameFloor and higher GPU busy (0=off, 1=on; default 1)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_l3_gate, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_cpufreq_l3_gate, "I", d_cpufreq_l3_gate);
 
