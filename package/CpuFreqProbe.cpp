@@ -1028,6 +1028,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t brightQuietNs = 0;
     uint8_t brightBurstCount = 0;
     uint64_t brightIdleParkNs = 0;
+    uint8_t brightParkSpikes = 0;
     uint8_t memHiStreak = 0;
     bool brightQuiet = false;
     bool spiParked = false;
@@ -1042,6 +1043,7 @@ void governorThread(void *, wait_result_t) {
                 panelOffQuietNs = 0ull;
                 brightQuietNs = 0ull;
                 brightIdleParkNs = 0ull;
+                brightParkSpikes = 0u;
                 brightBurstCount = 0u;
                 memHiStreak = 0u;
                 brightQuiet = false;
@@ -1550,15 +1552,11 @@ void governorThread(void *, wait_result_t) {
             parkMode, panelOff ? 1u : 0u, panelOffQuietNs, sleepingNow ? 1 : 0, schedReady ? 1 : 0);
         const bool wantPanelPark = (panelParkMask != SHENG_CPU_MASK_ALL);
         const uint32_t brightParkMode = __atomic_load_n(&gBrightIdleParkMode, __ATOMIC_ACQUIRE);
-        if (brightParkMode != SHENG_CPUFREQ_BRIGHT_PARK_ECORES || !brightQuiet || !brightSave || panelOff) {
-            brightIdleParkNs = 0ull;
-        } else {
-            const uint64_t remain = SHENG_CPUFREQ_BRIGHT_PARK_HOLD_NS - brightIdleParkNs;
-            brightIdleParkNs += ns < remain ? ns : remain;
-        }
-        const uint32_t brightParkMask = sheng_cpufreq_bright_idle_rec_mask(
-            brightParkMode, brightQuiet ? 1u : 0u, brightIdleParkNs,
-            panelOff ? 1u : 0u, sleepingNow ? 1 : 0, schedReady ? 1 : 0);
+        const uint32_t brightParkMask = sheng_cpufreq_bright_idle_park_step(
+            brightParkMode, brightSave, panelOff ? 1u : 0u, powerMode,
+            sleepingNow ? 1 : 0, schedReady ? 1 : 0, boost ? 1 : 0, framing ? 1 : 0,
+            idleRenderActive ? 1 : 0, gpuBusyPm, maxBusyPm, sumBusyPm, ns,
+            &brightIdleParkNs, &brightParkSpikes);
         const uint32_t effectiveBaseRecMask =
             (wantRecMask == SHENG_CPU_MASK_ALL && brightParkMask != SHENG_CPU_MASK_ALL) ? brightParkMask : wantRecMask;
         const uint32_t effectiveRecMask = wantPanelPark ? panelParkMask : effectiveBaseRecMask;

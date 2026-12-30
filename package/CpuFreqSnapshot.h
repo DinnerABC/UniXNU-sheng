@@ -102,6 +102,41 @@ static inline uint32_t sheng_cpufreq_bright_idle_rec_mask(
            bright_idle_ns >= SHENG_CPUFREQ_BRIGHT_PARK_HOLD_NS ? 0x07u : 0xffu;
 }
 
+/* Long-idle E-core guidance with bounded tolerance for isolated short load spikes.
+ * Light windows accumulate toward the 2 s hold. A moderate spike does not reset
+ * the timer, but contributes no time; four consecutive moderate spikes, a severe
+ * spike, HID/frame/GPU-render activity, panel-off, sleep or scheduler-unready
+ * state reset immediately. Default mode 0 returns 0xff. */
+static inline uint32_t sheng_cpufreq_bright_idle_park_step(
+    uint32_t mode, uint32_t bright_save, uint32_t panel_off, uint32_t power_mode,
+    int sleeping, int sched_ready, int boost, int framing, int has_gpu_render,
+    uint32_t gpu_busy_pm, uint32_t max_busy_pm, uint32_t sum_busy_pm, uint64_t dt_ns,
+    uint64_t *idle_ns, uint8_t *spike_count)
+{
+    if (!idle_ns || !spike_count) return 0xffu;
+    if (mode != SHENG_CPUFREQ_BRIGHT_PARK_ECORES || !bright_save || panel_off ||
+        power_mode != SHENG_CPUFREQ_PM_AUTO || sleeping || !sched_ready || boost ||
+        framing || has_gpu_render || gpu_busy_pm >= 50u ||
+        max_busy_pm >= 800u || sum_busy_pm >= 800u) {
+        *idle_ns = 0ull;
+        *spike_count = 0u;
+        return 0xffu;
+    }
+    if (max_busy_pm < 500u && sum_busy_pm < 550u) {
+        *spike_count = 0u;
+        const uint64_t remain = SHENG_CPUFREQ_BRIGHT_PARK_HOLD_NS - *idle_ns;
+        *idle_ns += dt_ns < remain ? dt_ns : remain;
+    } else {
+        if (*spike_count < 4u) ++*spike_count;
+        if (*spike_count >= 4u) {
+            *idle_ns = 0ull;
+            *spike_count = 0u;
+            return 0xffu;
+        }
+    }
+    return *idle_ns >= SHENG_CPUFREQ_BRIGHT_PARK_HOLD_NS ? 0x07u : 0xffu;
+}
+
 /* Wave B1 bright-screen quiet tracker: enters quiet after 200 ms of light bright-screen idle
  * (max_busy_pm < 300, sum_busy_pm < 450, no HID boost, no framing, no active GPU render, gpu < 50 pm).
  * Tolerates a single-window spike (< 500 pm) without thrashing; resets immediately on HID/GPU/sustained load. */

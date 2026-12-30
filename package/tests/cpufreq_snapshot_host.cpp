@@ -2790,6 +2790,28 @@ static int brightIdleL3Test() {
     CHECK(sheng_cpufreq_bright_idle_park_control(0, 0) == 1);
     CHECK(sheng_cpufreq_bright_idle_park_control(1, 0) == 0);
     CHECK(sheng_cpufreq_bright_idle_park_control(0, 0) == 0);
+    {
+        uint64_t parkNs = 0;
+        uint8_t spikes = 0;
+        const uint64_t step = 16000000ull;
+        for (unsigned i = 0; i < 124u; ++i)
+            CHECK(sheng_cpufreq_bright_idle_park_step(1u,1u,0u,0u,0,1,0,0,0,0,40u,320u,step,&parkNs,&spikes) == 0xffu);
+        for (unsigned i = 0; i < 3u; ++i)
+            CHECK(sheng_cpufreq_bright_idle_park_step(1u,1u,0u,0u,0,1,0,0,0,0,600u,620u,step,&parkNs,&spikes) == 0xffu);
+        CHECK(sheng_cpufreq_bright_idle_park_step(1u,1u,0u,0u,0,1,0,0,0,0,40u,320u,step,&parkNs,&spikes) == 0x07u);
+        for (unsigned i = 0; i < 3u; ++i)
+            CHECK(sheng_cpufreq_bright_idle_park_step(1u,1u,0u,0u,0,1,0,0,0,0,600u,620u,step,&parkNs,&spikes) == 0x07u);
+        CHECK(sheng_cpufreq_bright_idle_park_step(1u,1u,0u,0u,0,1,0,0,0,0,600u,620u,step,&parkNs,&spikes) == 0xffu);
+        CHECK(parkNs == 0ull);
+        parkNs = 1000000000ull; spikes = 0;
+        CHECK(sheng_cpufreq_bright_idle_park_step(1u,1u,0u,0u,0,1,1,0,0,0,40u,320u,step,&parkNs,&spikes) == 0xffu);
+        CHECK(parkNs == 0ull);
+        parkNs = 0;
+        for (unsigned i = 0; i < 20u; ++i)
+            sheng_cpufreq_bright_idle_park_step(1u,1u,0u,0u,0,1,0,0,0,0,40u,320u,step,&parkNs,&spikes);
+        CHECK(sheng_cpufreq_bright_idle_park_step(0u,1u,0u,0u,0,1,0,0,0,0,40u,320u,step,&parkNs,&spikes) == 0xffu);
+        CHECK(parkNs == 0ull);
+    }
     setup(-1);
     sheng_bright_save = 1u;
     CHECK(sheng_cpufreq_bright_idle_park_control(1, 1) == 0);
