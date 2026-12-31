@@ -150,7 +150,7 @@ system profile attachment, report 5 and pressure are still target gates.
 
 ## sp7 hardware evidence and sp8 tablet candidate (2026-11-29)
 
-The sp7 official image (boot UUID C90DE27E-A20C-47D4-A392-EDD69070A6AE,
+The sp7 official image (boot UUID [redacted],
 macOS 27.3 / 26C5035r) paired the exact PMIC identity and attached M80p BLE HID.
 After the user granted Input Monitoring normally, the installed pressure daemon
 remained running. A 180-second capture received 2,680 BLE report-5 callbacks
