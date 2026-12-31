@@ -12,10 +12,11 @@ INPUTS = {
 }
 OUTPUTS = {
     'NativeDpuBackend.h': '5540bbb8b0588b5aaa3c03a9b64dc05fa85a04c98750546ca225ae4cf8d94c9f',
-    'NativeLegacyDisplay.cpp': '80d84d06b43e3b0d2c9b32b41e36323257ebf196cc588e7ae44c6f56a4faee2b',
+    'NativeLegacyDisplay.cpp': 'faa4c08eeb94ccaa4f197f7a5d9a8894f0b27ac7e036a14f41512d0f556eaccb',
 }
 INCLUDES = ('ShengDpu9Motion.h', 'ShengDpu9Layers.inc', 'ShengDpu9Video.inc', 'ShengDpu9Planes.inc',
-            'ShengDpu9Swap.h', 'ShengDpu9Swap.inc', 'ShengDpu9Sched.h', 'ShengDpu9Sched.inc')
+            'ShengDpu9Swap.h', 'ShengDpu9Swap.inc', 'ShengDpu9Sched.h', 'ShengDpu9Sched.inc',
+            'ShengDpu9VideoWhy.h', 'ShengDpu9VideoCrop.h')
 
 
 def stage_frontend(gop: Path, display: Path, dest: Path) -> None:
