@@ -5,16 +5,17 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-# Public GopFramebuffer 9c23b508. Re-review both sides when changing the pin.
+# Public GopFramebuffer 2d84aac. Re-review both sides when changing the pin.
 INPUTS = {
     'NativeDpuBackend.h': 'c21c6e8642d2a8e20922363d818cc26f1e69acc84a5462383347d44b1d0abee8',
     'NativeLegacyDisplay.cpp': '8855fcdb415112c2df9df863908f6164675c000f7c567f33e7e41e30d1c4545e',
 }
 OUTPUTS = {
-    'NativeDpuBackend.h': 'b3aca771a29d7b314e35252cd18886cea7599eb58f38a3ed22f2ffc8520da221',
-    'NativeLegacyDisplay.cpp': 'ed02c0d1feb833f12a6c81ae1da1fb516ce09cb1734c11f7f94011bc3a0e00d8',
+    'NativeDpuBackend.h': '5540bbb8b0588b5aaa3c03a9b64dc05fa85a04c98750546ca225ae4cf8d94c9f',
+    'NativeLegacyDisplay.cpp': '80d84d06b43e3b0d2c9b32b41e36323257ebf196cc588e7ae44c6f56a4faee2b',
 }
-INCLUDES = ('ShengDpu9Motion.h', 'ShengDpu9Layers.inc', 'ShengDpu9Video.inc', 'ShengDpu9Planes.inc')
+INCLUDES = ('ShengDpu9Motion.h', 'ShengDpu9Layers.inc', 'ShengDpu9Video.inc', 'ShengDpu9Planes.inc',
+            'ShengDpu9Swap.h', 'ShengDpu9Swap.inc', 'ShengDpu9Sched.h', 'ShengDpu9Sched.inc')
 
 
 def stage_frontend(gop: Path, display: Path, dest: Path) -> None:
@@ -29,7 +30,7 @@ def stage_frontend(gop: Path, display: Path, dest: Path) -> None:
         for name, expected in INPUTS.items():
             data = (source / name).read_bytes()
             if hashlib.sha256(data).hexdigest() != expected:
-                raise ValueError(f'{name} differs from GopFramebuffer 9c23b508. Check the sheng feed pin.')
+                raise ValueError(f'{name} differs from GopFramebuffer 2d84aac. Check the sheng feed pin.')
             (work / name).write_bytes(data)
         subprocess.run(['patch', '-f', '-s', '-F', '0', '-p1', '-i', board / 'GopFramebuffer.patch'],
                        cwd=work, check=True, timeout=30)
