@@ -50,7 +50,7 @@ def generate(build, out, overrides=None):
 def regenerate(mac, ipad):
     gen = runpy.run_path(str(HERE / 'gen-board-abi.py'))
     abi, slots = mac['abi'], mac['slots']
-    # Replay the reviewed oracle and family roles. The three v2 slots must be
+    # Replay the reviewed oracle and family roles. The five v2 slots must be
     # rediscovered from the actual declarations, independent of those roles.
     oracle = {abi['methods'][label]: f'{len(method)}{method}E'
               for label, (method, _) in gen['LEGACY_MACOS'].items()}

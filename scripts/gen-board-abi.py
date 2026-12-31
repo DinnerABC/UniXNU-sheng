@@ -49,6 +49,8 @@ LEGACY_PROTOTYPES = {
 # Preserve the reviewed macOS spellings, including the five-digit opaque name.
 # Slot 470 is a const query, independent of the family's queue cleanup.
 LEGACY_MACOS_V2 = {
+    'getMatrix': ('opaque308_19157', 'IOReturn getMatrix(uint32_t,void *)'),
+    'setMatrix': ('opaque309_255734', 'IOReturn setMatrix(uint32_t,const void *)'),
     'are_timings_enabled': ('are_timings_enabled', 'bool are_timings_enabled() const'),
     'clear_up_swap_queue_gated': ('clear_up_swap_queue_gated', 'void clear_up_swap_queue_gated()'),
     'getDigitalModeBlock': ('opaque333_35712',
