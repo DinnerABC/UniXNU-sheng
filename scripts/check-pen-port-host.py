@@ -23,7 +23,7 @@ def main():
     kernel_tests = [
         ('power', ROOT / 'package/tests/pen_power_host.c', ['-std=c11']),
         ('pressure-cache', ROOT / 'package/tests/pen_pressure_cache.cpp', ['-std=c++20']),
-        ('motion', ROOT / 'package/tests/pen_motion_host.cpp', ['-std=c++20']),
+        ('stroke-motion', ROOT / 'package/tests/sheng_pen_host.cpp', ['-std=c++20']),
     ]
     for name, source, extra in kernel_tests:
         exe = out / (name + '-host')
@@ -36,7 +36,7 @@ def main():
     # Exercise the actual production methods in package/ShengBattery.cpp.
     source = (ROOT / 'package/ShengBattery.cpp').read_text()
     methods = []
-    for marker in ('    void pump() {', '    static void penTick(', '    static void requestAction('):
+    for marker in ('    void pump() {', '    static void penAction(', '    static void requestAction('):
         start = source.index(marker)
         end = source.index('{', start) + 1
         depth = 1
@@ -56,14 +56,14 @@ def main():
         subprocess.run(common + ['-std=c11', '-c', str(ROOT / 'package' / (stem + '.c')), '-o', str(obj)], check=True)
         objects.append(str(obj))
     exe = out / 'queue-host'
-    subprocess.run(common + ['-std=c++20', '-I', str(ROOT / 'package'), str(cpp), *objects, '-o', str(exe)], check=True)
+    subprocess.run(common + ['-std=c++20', '-DXNU_TARGET_OS_OSX=1', '-I', str(ROOT / 'package'), str(cpp), *objects, '-o', str(exe)], check=True)
     run = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
     print(run.stdout, end='')
     results.append(dict(name='production-queue', stdout=run.stdout, stderr=run.stderr, exit_code=run.returncode))
 
     for name, script in (
         ('hid-contract', ROOT / 'scripts/check-focus-pen-host.py'),
-        ('hid-kernel-pen', ROOT / 'drivers/ShengHidInput/test_pen_kernel.py'),
+        ('hid-ble-pen', ROOT / 'drivers/ShengHidInput/test_pen_ble.py'),
     ):
         run = subprocess.run([sys.executable, '-I', str(script)], check=True, capture_output=True, text=True)
         print(run.stdout, end='')

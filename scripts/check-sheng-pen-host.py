@@ -5,7 +5,7 @@
   - Pure C11 -Wpedantic check on ShengPenHidCore.h & ShengPenPower.h
   - Pure integer (-mgeneral-regs-only) compile check on all 4 kernel stylus headers
   - Python syntax check on scripts/build-gop-legacy-display-27.py
-  - Opt-in invariant check (board.toml untouched, TouchWake.h branch intact)
+  - Installed profile check (touch-pen=4, TouchWake.h branch intact)
 Model tests only; none touches hardware."""
 import py_compile
 import shutil
@@ -80,10 +80,11 @@ with tempfile.TemporaryDirectory() as tmp:
                        cfile=str(tmp_path / 'build_gop.pyc'), doraise=True)
     print('[PASS] py_compile scripts/build-gop-legacy-display-27.py')
 
-# 5. Verify opt-in default-off invariant and TouchWake.h integration
+# 5. Verify installed pen profile and TouchWake.h integration
 board_toml = (ROOT / 'board.toml').read_text(encoding='utf-8')
-if 'touch-pen' in board_toml:
-    raise SystemExit('FAIL: board.toml must remain default-off (no touch-pen boot-arg)')
+import tomllib
+args = tomllib.loads(board_toml)['os_overrides']['macos-27.3-26C5035r']['payload']['kernel_args']
+assert [arg for arg in args if arg.startswith('touch-pen=')] == ['touch-pen=4']
 touch_probe = (PACKAGE / 'TouchProbe.cpp').read_text(encoding='utf-8')
 start = touch_probe.index('if (work & TouchDisplayWake) {')
 branch = touch_probe[start:touch_probe.index('const auto lidAction', start)]
