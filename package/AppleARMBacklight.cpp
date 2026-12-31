@@ -45,6 +45,16 @@ extern "C" {extern volatile int32_t native_backlight_stats[16];}
 // The last brightness asked for: [0] level, [1] fade in milliseconds; [2] request timer runs, [3] fades begun from a request; [4] interrupts
 // with no status bit set, [5] the last status an interrupt saw.
 extern "C" {volatile int32_t native_backlight_request[6];}
+// Brightness path diagnostics for mode-switch jumps: totals by request key, and the last large goal jumps with caller pid/name.
+extern "C" {
+volatile uint32_t native_backlight_req_total[4];
+volatile uint32_t native_backlight_suppressed[2];
+volatile uint32_t native_backlight_jump_log[8][6];
+char native_backlight_jump_name[8][20];
+volatile uint32_t native_backlight_jump_seq;
+}
+extern "C" int proc_selfname(char *, int) __attribute__((weak_import));
+extern "C" int proc_selfpid(void) __attribute__((weak_import));
 // Stage 1A KTZ8866A/B BL_EN (0x08 bit 6) gating telemetry: [0] gate enabled, [1] eng A readback,
 // [2] eng B readback, [3] disable writes ok, [4] enable writes ok, [5] live enabled mask (bit 0/1).
 extern "C" {volatile uint32_t native_backlight_bl_en[6];}
@@ -69,6 +79,7 @@ extern "C" __attribute__((weak, visibility("hidden"))) bool native_legacy_displa
     __atomic_store_n(&gWakeFrameApiStubHit, 1u, __ATOMIC_RELAXED);
     return false;
 }
+extern "C" __attribute__((weak, visibility("hidden"))) uint64_t native_legacy_display_mode_switch_time(void) { return 0; }
 
 namespace {
 constexpr uint64_t kGcc = 0x100000, kSeA = 0xa84000, kSeB = 0x988000;
@@ -138,6 +149,9 @@ volatile uint32_t gSystemAsleep;
 // again after a frame with a surface came: the panel is dark too. gDisplayOn is 1 once such a frame came, so that a system wake that
 // ends with the display still off leaves the panel dark.
 volatile uint32_t gDisplayOff, gDisplayOn = 1;
+// Last non-zero panel level so a display-off request (0) cannot leave the panel dark when the
+// compositor turns the display back on without resending a brightness value.
+volatile uint32_t gLastPositiveLevel;
 // 1 from the has-powered-on notification or the display coming on until confirmed presentation or fallback timeout.
 // gSystemAsleep tracks PM sleep separately from gWaitingForFrame so a wake while displayOn==0 still arms later display(true).
 volatile uint32_t gWaitingForFrame, gWaking, gArmedWakeGen;
@@ -529,7 +543,10 @@ class ShengBacklight : public IOService {
             __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);
             notifyAlsDisplayLocked(1);
             shouldLight = true;
-            if (self->published) self->setLevel(self->level);
+            uint32_t lightLevel = self->level;
+            if (!lightLevel) lightLevel = __atomic_load_n(&gLastPositiveLevel, __ATOMIC_ACQUIRE);
+            if (lightLevel) self->level = lightLevel;
+            if (self->published) self->setLevel(lightLevel);
         }
         if (shouldLight) {
             IOLog("sheng backlight: panel back to its level %llu ms after the wake or the display coming on%s\n",
@@ -582,6 +599,7 @@ class ShengBacklight : public IOService {
     }
 #endif
     void setLevel(uint32_t value) {
+        if (value) __atomic_store_n(&gLastPositiveLevel, value, __ATOMIC_RELEASE);
         const uint32_t scaled = sheng_backlight_lpm_scale(value, sheng_power_read_mode());
         const bool dark = lid_backlight_dark(
                               __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,
@@ -681,7 +699,13 @@ class ShengBacklight : public IOService {
 #endif
         const struct {const char *key; uint32_t nits;} products[] = {{"LminProduct", kMinNits}, {"LmidProduct", kMidNits}};
         for (const auto &product : products) {
-            if (OSNumber *value = OSNumber::withNumber(product.nits, 32)) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            // WindowServer reads these as 16.16 fixed-point nits; passing bare nits made them 65536x too small.
+            const uint64_t encoded = (uint64_t)product.nits << 16;
+#else
+            const uint64_t encoded = product.nits;
+#endif
+            if (OSNumber *value = OSNumber::withNumber(encoded, 32)) {
                 setProperty(product.key, value);
                 value->release();
             }
@@ -875,15 +899,38 @@ public:
         if (!dictionary) return kIOReturnBadArgument;
         // iPadOS 27 sends signed 16.16 nits and ramps them itself (zero or less is the display going dark); iPadOS 17 sends a level and a
         // fade period in 16.16 seconds.
+        OSNumber *nitsValue = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"));
+        OSNumber *brightnessValue = OSDynamicCast(OSNumber, dictionary->getObject("brightness"));
+        const uint32_t rawReq = nitsValue ? nitsValue->unsigned32BitValue()
+                                          : brightnessValue ? brightnessValue->unsigned32BitValue() : 0u;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        // WindowServer sends a spurious fixed 400-nit request right after setDigitalOutMode on a refresh-rate change while
+        // its own CoreBrightness state stays at the user's brightness. Ignore only that exact value within 2 s of a mode switch.
+        if (nitsValue && rawReq == (400u << 16)) {
+            const uint64_t switchedAt = native_legacy_display_mode_switch_time();
+            if (switchedAt != 0) {
+                const uint64_t nowAbs = mach_absolute_time();
+                uint64_t ns = 0;
+                if (nowAbs >= switchedAt) absolutetime_to_nanoseconds(nowAbs - switchedAt, &ns);
+                if (ns < 2000000000ull) {
+                    __atomic_fetch_add(&native_backlight_suppressed[0], 1u, __ATOMIC_RELAXED);
+                    __atomic_store_n(&native_backlight_suppressed[1], rawReq, __ATOMIC_RELAXED);
+                    return kIOReturnSuccess;
+                }
+            }
+        }
+#endif
+        const uint32_t reqMask = (nitsValue ? 1u : 0u) | (brightnessValue ? 2u : 0u) |
+                                 (dictionary->getObject("FadePeriod") ? 4u : 0u);
         uint32_t goal;
         uint64_t milliseconds = 0;
-        if (OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"))) {
-            const int32_t requestedNits = (int32_t)nits->unsigned32BitValue();
+        if (nitsValue) {
+            const int32_t requestedNits = (int32_t)nitsValue->unsigned32BitValue();
             goal = levelForNits(requestedNits);
             if (&sheng_als_notify_manual && requestedNits > 0) sheng_als_notify_manual(requestedNits);
-        } else if (OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"))) {
+        } else if (brightnessValue) {
             OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
-            const int32_t requested = (int32_t)brightness->unsigned32BitValue();
+            const int32_t requested = (int32_t)brightnessValue->unsigned32BitValue();
             goal = requested < 0 ? 0 : (uint32_t)requested > kMaxLevel ? kMaxLevel : (uint32_t)requested;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX && defined(SHENG_BLC2)
             if (goal < kMinLevel) goal = kMinLevel;
@@ -895,6 +942,25 @@ public:
             }
         } else {
             return kIOReturnSuccess;
+        }
+        __atomic_fetch_add(&native_backlight_req_total[0], 1u, __ATOMIC_RELAXED);
+        if ((reqMask & 3u) == 1u) __atomic_fetch_add(&native_backlight_req_total[1], 1u, __ATOMIC_RELAXED);
+        else if ((reqMask & 3u) == 2u) __atomic_fetch_add(&native_backlight_req_total[2], 1u, __ATOMIC_RELAXED);
+        else if ((reqMask & 3u) == 3u) __atomic_fetch_add(&native_backlight_req_total[3], 1u, __ATOMIC_RELAXED);
+        if (goal > level + 128u || level > goal + 128u) {
+            const uint32_t seq = __atomic_fetch_add(&native_backlight_jump_seq, 1u, __ATOMIC_RELAXED);
+            const uint32_t slot = seq & 7u;
+            char name[20] = {};
+            int pid = 0;
+            if (&proc_selfname) proc_selfname(name, sizeof(name) - 1);
+            if (&proc_selfpid) pid = proc_selfpid();
+            native_backlight_jump_log[slot][0] = reqMask;
+            native_backlight_jump_log[slot][1] = rawReq;
+            native_backlight_jump_log[slot][2] = goal;
+            native_backlight_jump_log[slot][3] = level;
+            native_backlight_jump_log[slot][4] = (uint32_t)pid;
+            native_backlight_jump_log[slot][5] = seq;
+            memcpy((char *)native_backlight_jump_name[slot], name, sizeof(name));
         }
         bump(1);
         native_backlight_request[0] = (int32_t)goal;
