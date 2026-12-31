@@ -86,8 +86,11 @@ import tomllib
 args = tomllib.loads(board_toml)['os_overrides']['macos-27.3-26C5035r']['payload']['kernel_args']
 assert [arg for arg in args if arg.startswith('touch-pen=')] == ['touch-pen=4']
 touch_probe = (PACKAGE / 'TouchProbe.cpp').read_text(encoding='utf-8')
-start = touch_probe.index('if (work & TouchDisplayWake) {')
+start = touch_probe.index('if (work & (TouchDisplayWake | TouchRefreshChanged)) {')
 branch = touch_probe[start:touch_probe.index('const auto lidAction', start)]
-if 'touch_wake_scan_live(' not in branch or 'lastCounter' in branch:
+refresh = branch.index('if (work & TouchRefreshChanged) {')
+reset = branch.index('lastCounter = 0xffffffffu;', refresh)
+if (branch.count('lastCounter') != 1 or branch[refresh:reset].count('{') <= branch[refresh:reset].count('}')
+        or 'touch_wake_scan_live(' not in branch[:refresh]):
     raise SystemExit('FAIL: TouchDisplayWake branch must keep using touch_wake_scan_live alone')
 print('PASS: sheng pen host tests (model only)')
