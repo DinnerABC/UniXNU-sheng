@@ -5,14 +5,14 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-# Public GopFramebuffer 9c23b508. Re-review both sides when changing the pin.
+# Public GopFramebuffer f9a4a047. Re-review both sides when changing the pin.
 INPUTS = {
     'NativeDpuBackend.h': 'c21c6e8642d2a8e20922363d818cc26f1e69acc84a5462383347d44b1d0abee8',
-    'NativeLegacyDisplay.cpp': 'cc5c7439f72b527bc2c69c2be11471dfb9f0b8881352b3b4885e135a39c6d008',
+    'NativeLegacyDisplay.cpp': '7e70473cff8d021555b5f6e9072cab2e40f60cfb84fb95f8705fbd635f82f1ad',
 }
 OUTPUTS = {
     'NativeDpuBackend.h': 'b3aca771a29d7b314e35252cd18886cea7599eb58f38a3ed22f2ffc8520da221',
-    'NativeLegacyDisplay.cpp': '91fab05e727b7827c323fde0606534593946916fcde016d83fd6be73a4883554',
+    'NativeLegacyDisplay.cpp': 'f0b11e5295374398bf7cf9032283b4cc978a767ffbfa8a7bf8ea574819045863',
 }
 INCLUDES = ('ShengDpu9Motion.h', 'ShengDpu9Layers.inc', 'ShengDpu9Video.inc', 'ShengDpu9Planes.inc')
 
@@ -29,7 +29,7 @@ def stage_frontend(gop: Path, display: Path, dest: Path) -> None:
         for name, expected in INPUTS.items():
             data = (source / name).read_bytes()
             if hashlib.sha256(data).hexdigest() != expected:
-                raise ValueError(f'{name} differs from GopFramebuffer 9c23b508. Check the sheng feed pin.')
+                raise ValueError(f'{name} differs from GopFramebuffer f9a4a047. Check the sheng feed pin.')
             (work / name).write_bytes(data)
         subprocess.run(['patch', '-f', '-s', '-F', '0', '-p1', '-i', board / 'GopFramebuffer.patch'],
                        cwd=work, check=True, timeout=30)
