@@ -4,6 +4,7 @@
 // Stage 1-4: PM8550B L9B (3.3 V) via RPMh active TCS 2, TLMM GPIO 41 reset pulse, TLMM GPIO 40 IRQ observation.
 // QSEE Stage 1-5: Qualcomm QTEE SMCInvoke + SHMBridge + MinkIPC CAppLoader (UID 122) to load stock signed fpcsheng.mbn.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOService.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -1023,6 +1024,12 @@ errno_t fpCtlDisconnect(kern_ctl_ref, uint32_t, void *unitinfo) {
 }
 
 errno_t fpCtlGetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data, size_t *len) {
+    if (opt == UNIXNU_FP_TAKE_MATCH) {
+        if (!len) return EINVAL;
+        if (!data || *len < sizeof(uint32_t)) { *len = sizeof(uint32_t); return EMSGSIZE; }
+        *len = sizeof(uint32_t);
+        return dispatchSession(unitinfo, opt, data);
+    }
     if (opt == UNIXNU_FP_NEXT || opt == UNIXNU_FP_EXPORT || opt == UNIXNU_FP_OWNER_RECORD) {
         const size_t size = opt == UNIXNU_FP_OWNER_RECORD ? sizeof(UnixnuFpOwnerRecord) :
             opt == UNIXNU_FP_NEXT ? sizeof(UnixnuFpEvent) : sizeof(UnixnuFpChunk);
@@ -1273,6 +1280,28 @@ errno_t fpCtlSend(kern_ctl_ref ctlref, uint32_t unit, void *unitinfo, mbuf_t m, 
     return enqRc;
 }
 
+// Discovery only. Read mutable state from the privileged control, never IORegistry.
+// The provider has the same boot lifetime as the registered control.
+void publishFingerprintProvider() {
+    IOService *parent = IOService::getResourceService();
+    if (!parent) return;
+    IOService *nub = new IOService;
+    if (!nub) return;
+    if (nub->init() && nub->setProperty(UNIXNU_FP_ENDPOINT, UNIXNU_FP_CONTROL) &&
+        nub->setProperty("FingerprintABIVersion", UNIXNU_FP_INFO_VERSION, 32)) {
+        nub->setName(UNIXNU_FP_PROVIDER);
+        if (nub->attach(parent)) {
+            if (nub->start(parent)) {
+                nub->registerService();
+                return;
+            }
+            nub->detach(parent);
+        }
+    }
+    nub->release();
+    IOLog("[fingerprint] provider discovery unavailable\n");
+}
+
 void fpCtlRegister() {
     if (gFp.ctlRef) return;
     kern_ctl_reg reg{};
@@ -1287,6 +1316,7 @@ void fpCtlRegister() {
     reg.ctl_setopt = fpCtlSetOpt;
     const errno_t rc = ctl_register(&reg, &gFp.ctlRef);
     if (rc != 0) IOLog("[fingerprint] kern_ctl register failed: %d\n", rc);
+    else publishFingerprintProvider();
 }
 
 int hwRailSet(void *ctx, uint32_t mv, uint32_t enable) {

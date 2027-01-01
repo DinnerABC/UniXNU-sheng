@@ -187,6 +187,21 @@ int main()
     req.operation = UnixnuFpIdentify;
     assert(!load() && !capture() && ev.kind == UnixnuFpMatched && ev.fid == 7);
     cancel();
+    uint32_t id = 0;
+    auto take = [&]{ return dispatchSession(&a, UNIXNU_FP_TAKE_MATCH, &id); };
+    assert(take() == ECANCELED && !id);
+    assert(!load() && !capture());
+    assert(dispatchSession(&b, UNIXNU_FP_TAKE_MATCH, &id) == ECANCELED && !id);
+    assert(!take() && id == ev.fid);
+    id = 0;
+    assert(take() == EACCES && !id && !session.owner);
+    assert(!load() && !capture());
+    clockMs += 5000;
+    assert(take() == ETIMEDOUT && !id);
+    assert(!load() && !capture());
+    gFp.sleeping = 1;
+    assert(take() == ECANCELED && !session.owner && !id);
+    gFp.sleeping = 0;
     returnedId = 0;
     assert(!load() && !capture() && ev.kind == UnixnuFpMatched && ev.fid == 7);
     cancel();
@@ -196,6 +211,12 @@ int main()
     returnedId = 7;
     updateFlag = 1;
     assert(!load() && !capture() && ev.kind == UnixnuFpMatched && ev.fid == 7 && ev.blob_size == 4070);
+    assert(take() == EACCES && !id);
+    assert(!load() && !capture());
+    UnixnuFpChunk out{};
+    assert(!dispatchSession(&a, UNIXNU_FP_EXPORT, &out) && out.length == 4064);
+    assert(!dispatchSession(&a, UNIXNU_FP_EXPORT, &out) && out.length == 6);
+    assert(!take() && id == 7);
     cancel();
     for (afterUpdate = 1; afterUpdate <= 3; ++afterUpdate) {
         assert(!load() && capture() == EPROTO && !session.owner);

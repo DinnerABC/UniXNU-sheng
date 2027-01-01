@@ -11,7 +11,8 @@ struct FpSession {
     uint32_t generation;
     UnixnuFpRequest request;
     FpPhase phase;
-    uint64_t deadline, next;
+    uint64_t deadline, next, matchExpiry;
+    uint32_t matchId;
     uint32_t cursor, total, edges;
     bool checking, enrolling, transfer;
     unsigned rejected;
@@ -391,6 +392,9 @@ static int stepOperation(UnixnuFpEvent &ev)
     }
     ev.fid = fid;
     ev.kind = UnixnuFpMatched;
+    // Transfer deadlines slide with each chunk. A match must not.
+    session.matchId = fid;
+    session.matchExpiry = nowMs() + 5000;
     return 0;
 }
 
@@ -437,6 +441,14 @@ static int sessionControl(FpCtlClient *client, int opt, void *data)
         if (!session.record.length) return EINVAL;
         memcpy(data, &session.record, sizeof session.record);
         zeroSensitive(&session.record, sizeof session.record);
+        return 0;
+    }
+    if (opt == UNIXNU_FP_TAKE_MATCH) {
+        if (session.request.operation != UnixnuFpIdentify || session.phase != Done ||
+            session.transfer || !session.matchId) return EACCES;
+        if (nowMs() >= session.matchExpiry) return ETIMEDOUT;
+        memcpy(data, &session.matchId, sizeof session.matchId);
+        session.matchId = 0;
         return 0;
     }
     if (session.record.length) return EINVAL;

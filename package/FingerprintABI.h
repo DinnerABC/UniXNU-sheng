@@ -6,6 +6,8 @@
 #define UNIXNU_FINGERPRINT_ABI_H
 #include <stdint.h>
 #define UNIXNU_FP_CONTROL "org.unixnu.fingerprint"
+#define UNIXNU_FP_PROVIDER "UniXNUFingerprintProvider"
+#define UNIXNU_FP_ENDPOINT "FingerprintControl"
 #define UNIXNU_FP_GET_STATUS_V1 1
 #define UNIXNU_FP_GET_INFO 8
 #define UNIXNU_FP_INFO_VERSION 1u
@@ -84,6 +86,10 @@ typedef char UnixnuFpV1SizeCheck[sizeof(UnixnuFpStatusV1) == 112 ? 1 : -1];
 /* Enrolled and Deleted carry the validated post-edit count and IDs in
  * the existing event. Consume only after durable export. No match rights. */
 #define UNIXNU_FP_CAP_EDIT_CATALOG (1u << 9)
+/* Read a uint32_t matched ID once, on the original privileged connection
+ * after completing any export. Local evidence only, never an Apple credential. */
+#define UNIXNU_FP_CAP_TAKE_MATCH (1u << 10)
+#define UNIXNU_FP_TAKE_MATCH 17
 #define UNIXNU_FP_OPEN   9
 #define UNIXNU_FP_CANCEL 10
 #define UNIXNU_FP_IMPORT 11
