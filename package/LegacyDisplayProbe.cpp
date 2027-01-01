@@ -164,6 +164,35 @@ static void recordRejectedSwap(unsigned reason,const void *request,const void *s
         if(cls)strlcpy(name,cls,sizeof(name));}
     memcpy(native_legacy_rej_class,name,sizeof(name));
 }
+static void logRejectedSwap(unsigned reason,bool requestValid) {
+    static int on=-1;
+    static uint32_t busy,count,lastReason;
+    int enabled=__atomic_load_n(&on,__ATOMIC_RELAXED);
+    if(enabled<0) {
+        uint32_t value=0;enabled=PE_parse_boot_argn("log-display",&value,sizeof(value)) && value==1;
+        __atomic_store_n(&on,enabled,__ATOMIC_RELAXED);
+    }
+    if(!enabled || __atomic_exchange_n(&busy,1u,__ATOMIC_ACQUIRE))return;
+    // Never wait on another logger; four first/changed-reason lines per boot.
+    if(count<4 && (!count || reason!=lastReason)) {
+        lastReason=reason;++count;
+        uint32_t state[3]={},options[3]={},size[2]={},rects[2][4]={};uint64_t surface[7]={};
+        if(requestValid) {
+            for(unsigned i=0;i<3;++i){state[i]=native_legacy_rej_state[i];options[i]=native_legacy_rej_options[i];}
+            for(unsigned i=0;i<2;++i){size[i]=native_legacy_rej_size[i];for(unsigned j=0;j<4;++j)rects[i][j]=native_legacy_rej_rects[i][j];}
+        }
+        // The validator updates surface detail only at its backing/format rejection (reason 4).
+        bool surfaceValid=requestValid && reason==4;
+        if(surfaceValid)for(unsigned i=0;i<7;++i)surface[i]=native_legacy_rej_surface[i];
+        IOLog("sheng-fb: swap rejected r=%u request_valid=%u st=%x/%x/%x op=%x/%x/%x wh=%ux%u "
+              "rect0=%u,%u,%u,%u rect1=%u,%u,%u,%u surface_valid=%u surf=%llux%llu fmt=%08llx planes=%llu stride=%llu alloc=%llu len=%llu\n",
+              reason,(unsigned)requestValid,state[0],state[1],state[2],options[0],options[1],options[2],size[0],size[1],
+              rects[0][0],rects[0][1],rects[0][2],rects[0][3],rects[1][0],rects[1][1],rects[1][2],rects[1][3],(unsigned)surfaceValid,
+              (unsigned long long)surface[0],(unsigned long long)surface[1],(unsigned long long)surface[2],(unsigned long long)surface[3],
+              (unsigned long long)surface[4],(unsigned long long)surface[5],(unsigned long long)surface[6]);
+    }
+    __atomic_store_n(&busy,0u,__ATOMIC_RELEASE);
+}
 // Content statistics of presented frames (copy = kind 0, blank fill = kind 1): the first 32 are kept, with the time
 // in seconds since the first frame. A per-frame record shows the animation cadence and when the OS blanks the panel.
 #define NATIVE_LEGACY_FRAMES 32
@@ -266,6 +295,7 @@ void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const 
     native_legacy_swap_validation_result=accepted;native_legacy_swap_validation_reason=reason;
     native_legacy_swap_request=(uintptr_t)request;native_legacy_swap_surface=(uintptr_t)surface;
     native_legacy_swap_validation_checkpoint(accepted,reason,request,surface);
+    if(!accepted)logRejectedSwap(reason,request!=nullptr);
 }
 // Time of the pixel copy into the scanout buffer (counter ticks): swaps completed, last/maximum/sum, for the banner.
 volatile uint64_t native_legacy_copy_n,native_legacy_copy_last,native_legacy_copy_max,native_legacy_copy_sum,native_legacy_copy_bytes_last,native_legacy_copy_bytes_sum;
