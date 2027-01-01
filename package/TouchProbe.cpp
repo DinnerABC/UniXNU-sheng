@@ -23,7 +23,7 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include "TouchPen.h"
 #include "TouchPenStroke.h"
-#include "../drivers/ShengHidInput/PenBlePressure.h"
+#include "PenBlePressure.h"
 extern "C" {
 bool native_hid_pen_report(int x,int y,unsigned pressure,unsigned flags,int tx,int ty) __attribute__((weak_import));
 int sheng_pen_hid_report(int x,int y,unsigned pressure,unsigned flags,int tx,int ty) __attribute__((weak_import));
