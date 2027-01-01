@@ -40,14 +40,14 @@
     };
 };
 
-// The scheduler runs the A510 cores as an E cluster and the others as a P cluster.
+// The scheduler runs the A510 cores as an E cluster, A715/A710 as an M cluster, and Cortex-X3 as a P cluster.
 &cpu0 { unixnu,cluster-type = "E"; };
 &cpu1 { unixnu,cluster-type = "E"; };
 &cpu2 { unixnu,cluster-type = "E"; };
-&cpu3 { unixnu,cluster-type = "P"; };
-&cpu4 { unixnu,cluster-type = "P"; };
-&cpu5 { unixnu,cluster-type = "P"; };
-&cpu6 { unixnu,cluster-type = "P"; };
+&cpu3 { unixnu,cluster-type = "M"; };
+&cpu4 { unixnu,cluster-type = "M"; };
+&cpu5 { unixnu,cluster-type = "M"; };
+&cpu6 { unixnu,cluster-type = "M"; };
 &cpu7 { unixnu,cluster-type = "P"; };
 &ufs { status = "okay"; };
 &ufsphy { status = "okay"; };
