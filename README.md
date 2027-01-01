@@ -76,3 +76,28 @@ UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 27 --uefi ../uefi-s
 See the [packaging script](https://unixnu.com/porting/packaging) page for the
 fixed steps, the board.toml keys and the verification the run performs.
 
+## Log reader partition
+
+The Linux reader defaults to `userdata` only when `ufs-root-partition` is absent
+from `/proc/cmdline`. For an independent `unixnu` root, pass
+`--append ufs-root-partition=unixnu` to the existing
+`package/linux-log/build-linux-log-boot.py` command. The matching native UFS
+payload must select the same partition.
+
+Once that reader is running, retrieve its log with:
+
+```sh
+python3 scripts/read-sheng-log.py --root-partition unixnu --out CAPTURE
+```
+
+The host checks the reader's command line and reads only the exact, case-sensitive
+GPT `PARTNAME`. Names match `[A-Za-z][A-Za-z0-9_-]{0,30}`. Empty or bare selectors,
+duplicate selectors or partition names, insufficient capacity, and unaligned
+sizes are refused. Log, export and diagnostic reads stay on that partition;
+there is no fallback to `userdata`, including an old reader's cached log.
+Reads use RAM output and do not mount or write either source partition.
+
+`python3 scripts/check-linux-log-host.py` tests fake sysfs, partition files and
+the existing reader argument generator. These host checks do not qualify UFS,
+USB or boot behavior; QEMU and device tests have not been run for this change.
+

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Speaker playback on the sheng board (boot argument audio, bits: 1 serve, 2 play a test tone first, 4 bring up the microphone
-// path, 8 press the power button once at 150 s for the lock sound; needs adsp=2). One kernel thread brings the path up in order:
+// path, 8 press the power button once at 150 s for the lock sound; audio-eq=0 bypasses the experimental EQ; needs adsp=2).
+// One kernel thread brings the path up in order:
 //   1  pass-through stream mapping in the apps SMMU for the DSP's audio streams, and the DSP's period buffers
 //   2  pins: secondary MI2S to the LPASS function, the two amplifier I2C buses, the shared amplifier reset (low 2 ms, then high)
 //   3  QUP clocks and the two GENI I2C engines (QUP1 SE5, QUP2 SE0) at 400 kHz from the 19.2 MHz DFS level
@@ -34,6 +35,7 @@ extern "C" {
 #include "SmmuBypass.h"
 #include "QcomRpmh.h"
 #include "ShengAudioAbi.h"
+#include "ShengSpeakerEq.h"
 }
 #include <IOKit/IOService.h>
 #include <libkern/OSKextLib.h>
@@ -164,11 +166,12 @@ struct Audio {
     // capPos, which advances by the frames each one carries (both directions share one clock); syncCapture moves it when the DSP's clock
     // drifts from the host's.
     int16_t *in;
-    bool micReady, capturing;
+    bool micReady, capturing, eqEnabled;
     uint64_t capNext, capDone, capPos;   // capture periods asked and returned; the timeline frame the next captured sample goes to
     uint32_t capInFlight;
 };
 Audio gAudio;
+ShengSpeakerEqState gSpeakerEq;
 
 // DSP thread: copy and wake, nothing else.
 void dspState(void *, int up) {
@@ -554,7 +557,10 @@ bool submit(uint64_t n) {
     const uint32_t at = (uint32_t)((n * kPeriodFrames) % kRingFrames), head = kRingFrames - at < kPeriodFrames ? kRingFrames - at : kPeriodFrames;
     memcpy(dst, gAudio.out + at * kChannels, head * kChannels * 2);
     if (head < kPeriodFrames) memcpy(dst + head * kChannels, gAudio.out, (kPeriodFrames - head) * kChannels * 2);
+    ShengSpeakerEqState eqNext;
     if (!gAudio.tone) {
+        eqNext = gSpeakerEq;
+        if (gAudio.eqEnabled) sheng_speaker_eq_process(&eqNext, dst, kPeriodFrames, n);
         memset(gAudio.out + at * kChannels, 0, head * kChannels * 2);
         if (head < kPeriodFrames) memset(gAudio.out, 0, (kPeriodFrames - head) * kChannels * 2);
         // Late: the audio server is running and had not written the period yet (the five seconds kept after a stop do not count).
@@ -579,6 +585,7 @@ bool submit(uint64_t n) {
     }
     cacheClean(dst, kPeriodBytes);
     if (!send(b, ar_write(b, sizeof b, kPort, (uint32_t)n, gAudio.dspAddr + slot * kPeriodBytes, gAudio.handle, kPeriodBytes))) return false;
+    if (!gAudio.tone && gAudio.eqEnabled) gSpeakerEq = eqNext;
     native_audio_stats[4] = native_audio_stats[4] + 1;
     gAudio.inFlight++;
     return true;
@@ -606,6 +613,7 @@ void startOutput() {
     // The DSP plays the first period at once, so it is the period of the timeline that plays now; the ones queued behind it follow in
     // order. (i533 labelled it kLeadFrames later, so every period was taken before the audio server wrote it: gaps, stutter and pops.)
     ShengAudioControl *c = gAudio.ctl;
+    sheng_speaker_eq_reset(&gSpeakerEq);
     // The plug-in adds each IO context's mix to the ring, so frames left from the last run must not be in it.
     if (!gAudio.tone) memset(gAudio.out, 0, kRingFrames * kChannels * 2);
     gAudio.next = gAudio.done = gAudio.first = (framesNow() + kPeriodFrames - 1) / kPeriodFrames;
@@ -1155,6 +1163,9 @@ extern "C" void sheng_audio_probe(void) {
     gAudio.atten = 30;
     PE_parse_boot_argn("audio-tone-ms", &gAudio.toneMs, sizeof gAudio.toneMs);
     PE_parse_boot_argn("audio-atten", &gAudio.atten, sizeof gAudio.atten);
+    uint32_t eqEnabled = 1;
+    PE_parse_boot_argn("audio-eq", &eqEnabled, sizeof eqEnabled);
+    gAudio.eqEnabled = eqEnabled != 0;
     native_audio_stats[0] = 1;
     if (!sheng_adsp_channel || !sheng_adsp_send) {fail(1); return;}
     gAudio.lock = IOLockAlloc();

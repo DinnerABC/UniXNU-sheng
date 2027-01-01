@@ -6,11 +6,42 @@
 #include <string.h>
 #include "../ShengAudioReach.h"
 #include "../ShengGpr.h"
+#include "../ShengSpeakerEq.h"
 
 static unsigned checks;
 #define CHECK(x) do {if (!(x)) {fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1);} ++checks;} while (0)
 static uint32_t le32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;}
 static uint32_t le16(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8;}
+static int speakerEqStateEqual(const ShengSpeakerEqState *a, const ShengSpeakerEqState *b)
+{
+    if (a->next_period != b->next_period || a->valid != b->valid) return 0;
+    for (unsigned ch = 0; ch < 2; ++ch)
+        if (a->channel[ch].x1 != b->channel[ch].x1 || a->channel[ch].x2 != b->channel[ch].x2 ||
+            a->channel[ch].y1 != b->channel[ch].y1 || a->channel[ch].y2 != b->channel[ch].y2) return 0;
+    return 1;
+}
+static void speakerEqChecks(void)
+{
+    int16_t split[16], whole[16];
+    for (unsigned i = 0; i < 16; ++i) split[i] = whole[i] = (int16_t)((int32_t)((i * 7919u) % 60001u) - 30000);
+    ShengSpeakerEqState a = {0}, b = {0};
+    sheng_speaker_eq_process(&a, whole, 8, 4);
+    sheng_speaker_eq_process(&b, split, 4, 4);
+    sheng_speaker_eq_process(&b, split + 8, 4, 5);
+    CHECK(memcmp(split, whole, sizeof whole) == 0);
+    CHECK(speakerEqStateEqual(&a, &b));
+
+    int16_t impulse[8] = {INT16_MAX, 0, 0, 0, 0, 0, 0, 0};
+    ShengSpeakerEqState c = {0}, fresh = {0};
+    sheng_speaker_eq_process(&c, impulse, 2, 10);
+    CHECK(impulse[0] > 0 && impulse[0] < INT16_MAX && impulse[1] == 0);
+    int16_t afterGap[4] = {INT16_MAX, 0, 0, 0};
+    int16_t fromFresh[4] = {INT16_MAX, 0, 0, 0};
+    sheng_speaker_eq_process(&c, afterGap, 2, 13);
+    sheng_speaker_eq_process(&fresh, fromFresh, 2, 13);
+    CHECK(memcmp(afterGap, fromFresh, sizeof afterGap) == 0);
+    CHECK(speakerEqStateEqual(&c, &fresh));
+}
 
 /* Walks the parameter blocks of an APM command; returns the count and checks each is 8-byte sized and stays inside the payload. */
 static unsigned blocks(const uint8_t *pkt, uint32_t n, uint32_t *iid, uint32_t *id, uint32_t *offset, unsigned max)
@@ -32,6 +63,7 @@ static unsigned blocks(const uint8_t *pkt, uint32_t n, uint32_t *iid, uint32_t *
 
 int main(void)
 {
+    speakerEqChecks();
     uint8_t b[GPR_MAX_PACKET];
     uint32_t iid[8], id[8], off[8];
     const ArFormat stereo = {48000, 16, 2}, mono = {48000, 16, 1};
