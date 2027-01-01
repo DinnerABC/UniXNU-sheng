@@ -14,7 +14,8 @@
 
 #define SHENG_AUDIO_CLASS "ShengAudio"
 #define SHENG_AUDIO_MAGIC 0x53484155u        /* 'SHAU' */
-#define SHENG_AUDIO_VERSION 1u
+#define SHENG_AUDIO_VERSION 2u
+#define SHENG_AUDIO_EFFECTS_PROPERTY 0x78736571u /* xseq, UInt32 CoreAudio custom property */
 #define SHENG_AUDIO_RATE 48000u
 #define SHENG_AUDIO_OUT_CHANNELS 2u
 #define SHENG_AUDIO_IN_CHANNELS 1u
@@ -32,7 +33,7 @@ typedef struct {
     uint32_t magic, version;
     uint32_t rate, out_channels, in_channels, period_frames, ring_frames, lead_frames;
     volatile uint32_t state;                 /* ShengAudio*Running / *Ready bits */
-    uint32_t reserved0;
+    volatile uint32_t effects_mode;         /* 0 bypass, 1 balanced, 2 dialogue, 3 wide; formerly reserved0 */
     uint64_t ticks_per_frame_q32;            /* host ticks per frame, 32.32 fixed point */
     volatile uint64_t out_anchor_host, in_anchor_host;
     volatile uint64_t out_frames, in_frames; /* frames the service consumed / produced so far */
@@ -42,6 +43,7 @@ typedef struct {
     volatile uint64_t in_written;            /* the service: the sample time after the last captured frame in the ring */
     volatile uint64_t out_written_host;      /* the plug-in: host time of its last write */
     volatile uint32_t out_holes;             /* the service: written periods that held a run of 64 or more silent frames */
+    volatile uint32_t volume_gain_q24;       /* HAL linear gain, for level-independent dynamics thresholds */
 } ShengAudioControl;
 
 /* Second half of the control page: the plug-in records what the audio server asked for and it does not answer (selector, object id

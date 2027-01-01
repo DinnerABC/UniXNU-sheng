@@ -18,6 +18,46 @@
 extern int boot_diag_request;
 extern volatile int boot_diag_status;
 SYSCTL_DECL(_kern);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern void sheng_pen_update(unsigned, unsigned);
+extern unsigned native_hid_pen_options(unsigned, bool);
+extern bool native_hid_pen_options_valid(unsigned);
+extern void native_hid_pen_keymap_ready(unsigned);
+// A bounded local preference only. This does not grant access to pen input.
+static int unixnu_pen_motion SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned enabled=0;
+  if(!PE_parse_boot_argn("touch-pen",&enabled,sizeof enabled) || enabled!=1)return ENOTSUP;
+  int value=(int)native_hid_pen_options(0,false);
+  const int result=sysctl_handle_int(oidp,&value,0,req);
+  if(result || !req->newptr)return result;
+  if(value<0 || !native_hid_pen_options_valid((unsigned)value))return EINVAL;
+  native_hid_pen_options((unsigned)value,true);
+  return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_motion, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_motion, "I", "Focus Pen scroll percent and stabilization level");
+
+static int unixnu_pen_input SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned enabled = 0;
+  if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
+  if (!req->newptr || req->newlen != 2 * sizeof(uint32_t)) return EINVAL;
+  uint32_t sample[2];
+  const int result = SYSCTL_IN(req, sample, sizeof sample);
+  if (result) return result;
+  if(sample[0]>2)return EINVAL;
+  if(sample[0]==2) {
+    if(sample[1] && !native_hid_pen_options_valid(sample[1]))return EINVAL;
+    native_hid_pen_keymap_ready(sample[1]);return 0;
+  }
+  if(sample[1]>(sample[0]==0?8191u:3u))return EINVAL;
+  sheng_pen_update(sample[0], sample[1]);
+  return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_input, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_input, "S", "Local Focus Pen pressure and barrel state");
+#endif
 SYSCTL_INT(_kern, OID_AUTO, unixnu_diag_request, CTLFLAG_RW | CTLFLAG_LOCKED,
            &boot_diag_request, 0, "Request one enabled diagnostic export");
 SYSCTL_INT(_kern, OID_AUTO, unixnu_diag_status, CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -62,6 +102,32 @@ static int unixnu_fairplay_diag SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_fairplay_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fairplay_diag, "A",
             "SoftwareAES selector counters and vmm-hide telemetry");
+
+// The cached CPU sampler is independent of diagnostic export; reading never polls hardware or starts the governor.
+#include "CpuFreqSnapshot.h"
+extern size_t sheng_cpufreq_snapshot_text(char *, size_t) __attribute__((weak_import));
+static int unixnu_cpufreq SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!sheng_cpufreq_snapshot_text) return ENOTSUP;
+  char text[SHENG_CPUFREQ_SNAPSHOT_TEXT];
+  const size_t length = sheng_cpufreq_snapshot_text(text, sizeof text);
+  return SYSCTL_OUT(req, text, length);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_cpufreq, "A",
+            "Cached EPSS domain state and CPU governor sample (kHz, per mille, nanoseconds)");
+
+// Raw LUT rows are returned from the lock-protected cache; this read path never touches EPSS.
+extern size_t sheng_cpufreq_lut_snapshot_copy(void *, size_t) __attribute__((weak_import));
+static int unixnu_cpufreq_lut SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!sheng_cpufreq_lut_snapshot_copy) return ENOTSUP;
+  sheng_cpufreq_lut_snapshot snapshot;
+  const size_t length = sheng_cpufreq_lut_snapshot_copy(&snapshot, sizeof snapshot);
+  if (length != sizeof snapshot) return EOVERFLOW;
+  return SYSCTL_OUT(req, &snapshot, length);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_lut, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_cpufreq_lut, "S",
+            "Cached raw SM8550 EPSS frequency LUT snapshot, version 2");
 
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,

@@ -34,6 +34,7 @@ extern "C" {
 #include "SmmuBypass.h"
 #include "QcomRpmh.h"
 #include "ShengAudioAbi.h"
+#include "ShengSpeakerEffects.h"
 }
 #include <IOKit/IOService.h>
 #include <libkern/OSKextLib.h>
@@ -169,6 +170,7 @@ struct Audio {
     uint32_t capInFlight;
 };
 Audio gAudio;
+ShengSpeakerEffects gSpeakerEffects;
 
 // DSP thread: copy and wake, nothing else.
 void dspState(void *, int up) {
@@ -481,6 +483,8 @@ bool setupShared() {
     c->ticks_per_frame_q32 = (uint64_t)(((__uint128_t)1000000000ULL * tb.denom << 32) / ((uint64_t)kRate * tb.numer));
     c->out_anchor_host = mach_absolute_time();
     c->in_anchor_host = c->out_anchor_host;
+    c->effects_mode = 0;
+    c->volume_gain_q24 = 1u<<24;
     c->version = SHENG_AUDIO_VERSION;
     __atomic_store_n(&c->magic, SHENG_AUDIO_MAGIC, __ATOMIC_RELEASE);
     return true;
@@ -554,7 +558,10 @@ bool submit(uint64_t n) {
     const uint32_t at = (uint32_t)((n * kPeriodFrames) % kRingFrames), head = kRingFrames - at < kPeriodFrames ? kRingFrames - at : kPeriodFrames;
     memcpy(dst, gAudio.out + at * kChannels, head * kChannels * 2);
     if (head < kPeriodFrames) memcpy(dst + head * kChannels, gAudio.out, (kPeriodFrames - head) * kChannels * 2);
+    ShengSpeakerEffects effectsNext;
     if (!gAudio.tone) {
+        effectsNext = gSpeakerEffects;
+        sheng_effects_process(&effectsNext, dst, kPeriodFrames, n, __atomic_load_n(&gAudio.ctl->effects_mode, __ATOMIC_ACQUIRE), __atomic_load_n(&gAudio.ctl->volume_gain_q24, __ATOMIC_ACQUIRE));
         memset(gAudio.out + at * kChannels, 0, head * kChannels * 2);
         if (head < kPeriodFrames) memset(gAudio.out, 0, (kPeriodFrames - head) * kChannels * 2);
         // Late: the audio server is running and had not written the period yet (the five seconds kept after a stop do not count).
@@ -579,6 +586,7 @@ bool submit(uint64_t n) {
     }
     cacheClean(dst, kPeriodBytes);
     if (!send(b, ar_write(b, sizeof b, kPort, (uint32_t)n, gAudio.dspAddr + slot * kPeriodBytes, gAudio.handle, kPeriodBytes))) return false;
+    if (!gAudio.tone) gSpeakerEffects = effectsNext;
     native_audio_stats[4] = native_audio_stats[4] + 1;
     gAudio.inFlight++;
     return true;
@@ -606,6 +614,7 @@ void startOutput() {
     // The DSP plays the first period at once, so it is the period of the timeline that plays now; the ones queued behind it follow in
     // order. (i533 labelled it kLeadFrames later, so every period was taken before the audio server wrote it: gaps, stutter and pops.)
     ShengAudioControl *c = gAudio.ctl;
+    sheng_effects_reset(&gSpeakerEffects);
     // The plug-in adds each IO context's mix to the ring, so frames left from the last run must not be in it.
     if (!gAudio.tone) memset(gAudio.out, 0, kRingFrames * kChannels * 2);
     gAudio.next = gAudio.done = gAudio.first = (framesNow() + kPeriodFrames - 1) / kPeriodFrames;
