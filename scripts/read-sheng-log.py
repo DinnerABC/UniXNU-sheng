@@ -2,7 +2,7 @@
 """Fetch the UniXNU diagnostic log (package/BootLog.c) from the sheng log reader (package/linux-log) over its USB CDC ACM shell and
 decode it; then, unless --no-reboot, run /bin/rebootbl so the tablet returns to fastboot.
 
-usage: read-sheng-log.py [--port /dev/cu.usbmodemXXXX] [--out build/sheng-logs] [--no-reboot] [--wait 120]
+usage: read-sheng-log.py [--port /dev/cu.usbmodemXXXX] [--out build/sheng-logs] [--no-reboot] [--wait 120] [--root-partition userdata]
        read-sheng-log.py --decode log.bin [--out DIR]       (decode a saved window only)
        read-sheng-log.py --prev prev.bin [--out DIR]        (decode the previous run's copy: sysctl -b kern.unixnu_prev_log)
 Output: DIR/<tag>-<boot id>/ log.bin, header.txt, msgbuf.txt, slots.txt (every slot of the run, oldest first) and latest.txt; with a
@@ -38,6 +38,62 @@ EXPORT3 = struct.Struct('<I')   # version 3: export_below (the export region end
 DIAG4 = struct.Struct('<II')    # version 4: diag_first, diag_bytes (package/BootDiagExport.c, in the same region)
 MSG5 = struct.Struct('<4I')     # version 5: msg_mode (0 linear, 1 stream ring), msg_resyncs, msg_head_lo, msg_head_hi
 LOG_BLOCKS = 8192               # the window the reader dumps (package/linux-log/init, NativeUfs kLogReserveBlocks)
+ROOT_PARTITION_ARG = 'ufs-root-partition'
+
+
+def root_partition_name(value):
+    """Same ASCII, letter-first GPT name contract as the native UFS boot argument."""
+    if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,30}', value, re.ASCII):
+        raise argparse.ArgumentTypeError('root partition must be 1–31 ASCII letters, digits, underscores or hyphens, starting with a letter')
+    return value
+
+
+def root_partition_from_cmdline(cmdline):
+    values = [arg for arg in cmdline.split() if arg == ROOT_PARTITION_ARG or arg.startswith(ROOT_PARTITION_ARG + '=')]
+    if len(values) > 1:
+        raise SystemExit('reader cmdline: duplicate ' + ROOT_PARTITION_ARG)
+    if not values:
+        return 'userdata'
+    if values[0] == ROOT_PARTITION_ARG:
+        raise SystemExit('reader cmdline: ' + ROOT_PARTITION_ARG + ' requires a value')
+    try:
+        return root_partition_name(values[0].split('=', 1)[1])
+    except argparse.ArgumentTypeError as error:
+        raise SystemExit('reader cmdline: ' + str(error)) from error
+
+
+def partition_read_command(root_partition, name, blocks_from_end, blocks):
+    """Read one bounded extent from exactly one PARTNAME to RAM; emit a success marker only after a complete dd."""
+    root_partition_name(root_partition)
+    if name not in ('log', 'export', 'diag') or not 0 < blocks <= blocks_from_end <= (1 << 63) - 1:
+        raise SystemExit('invalid reader extent')
+    # This runs on the Linux serial shell, not on the host. No source partition is mounted or opened for writing.
+    return f'''read_region() {{
+    P=; N=0;
+    for u in /sys/class/block/*/uevent; do
+        [ -f "$u" ] || continue;
+        if grep -F -x -q 'PARTNAME={root_partition}' "$u"; then
+            P=$(basename "$(dirname "$u")"); N=$((N + 1));
+        fi;
+    done;
+    [ "$N" -eq 1 ] || {{ echo 'ROOT_ERROR missing or duplicate PARTNAME={root_partition}'; return 1; }};
+    S=$(cat "/sys/class/block/$P/size") || {{ echo 'ROOT_ERROR cannot read size'; return 1; }};
+    case "$S" in ''|*[!0-9]*) echo 'ROOT_ERROR invalid size'; return 1;; esac;
+    [ "$S" -le 9223372036854775807 ] 2>/dev/null || {{ echo 'ROOT_ERROR size overflow'; return 1; }};
+    [ "$((S % 8))" -eq 0 ] || {{ echo 'ROOT_ERROR unaligned size'; return 1; }};
+    B=$((S / 8));
+    [ "$B" -ge {LOG_BLOCKS} ] && [ "$B" -ge {blocks_from_end} ] || {{ echo 'ROOT_ERROR partition too small'; return 1; }};
+    dd if="/dev/$P" of=/run/{name}.bin bs={BLOCK} skip=$((B - {blocks_from_end})) count={blocks} 2>/dev/null ||
+        {{ echo 'ROOT_ERROR read failed'; return 1; }};
+    [ "$(wc -c < /run/{name}.bin)" -eq {blocks * BLOCK} ] || {{ echo 'ROOT_ERROR short read'; return 1; }};
+    echo 'SHREAD_OK {blocks * BLOCK}';
+}}; read_region'''.replace('\n', ' ')
+
+
+def read_partition_region(run, root_partition, name, blocks_from_end, blocks):
+    result = run(partition_read_command(root_partition, name, blocks_from_end, blocks), 300)
+    if result.split() != [b'SHREAD_OK', str(blocks * BLOCK).encode()]:
+        raise SystemExit(f'{name} region refused: {result!r}')
 
 
 def unpack_export(blob, run, name='export'):
@@ -282,46 +338,55 @@ class Shell:
         return bytes(data)
 
 
-def fetch(port_path, out, reboot, retries=6, expected_tag=None):
+def fetch(port_path, out, reboot, retries=6, expected_tag=None, root_partition='userdata'):
+    root_partition_name(root_partition)
     shell = Shell(port_path)
     run = shell.run
     def pull(path, timeout=120):
         return shell.pull(path, timeout, retries)
 
-    data = pull('/run/log.bin')
-    (out / 'last-raw.gz').parent.mkdir(parents=True, exist_ok=True)
-    (out / 'last-raw.gz').write_bytes(data)
-    window = gzip.decompress(data)
-    run_dir = decode(window, out, expected_tag)
-    h = header(window)
-    if expected_tag and h['tag'].split(b'\0', 1)[0].decode(errors='replace') != expected_tag:
-        h['export_bytes'] = h['diag_bytes'] = 0
-    # The export region below the window, read from userdata on the reader (the same partition lookup as its init).
-    def region(first, size, name):
-        blocks = (size + BLOCK - 1) // BLOCK
-        made = run('P=; for u in /sys/class/block/*/uevent; do grep -q "^PARTNAME=userdata$" "$u" && P=$(basename $(dirname "$u")); done; '
-                   'B=$(( $(cat /sys/class/block/$P/size) / 8 )); '
-                   f'dd if=/dev/$P of=/run/{name}.bin bs=4096 skip=$((B - {LOG_BLOCKS} - {h["export_below"]} + {first})) '
-                   f'count={blocks} 2>/dev/null; wc -c < /run/{name}.bin', 300)
-        if int(made.split()[-1]) != blocks * BLOCK:
-            raise SystemExit(f'{name} region read short: {made!r}')
-        unpack_export(gzip.decompress(pull(f'/run/{name}.bin', 1800))[:size], run_dir, name)
-        run(f'rm -f /run/{name}.bin /run/l.gz')
-
-    # A region that fails to unpack still sends the tablet back to fastboot; the error is raised after.
     try:
-        if h.get('export_bytes') and h.get('export_below'):
-            region(h['export_first'], h['export_bytes'], 'export')
-        if h.get('diag_bytes') and h.get('export_below'):
-            region(h['diag_first'], h['diag_bytes'], 'diag')
-    finally:
+        cmdline, _, status = run('cat /proc/cmdline && echo SHCMDLINE_OK').rpartition(b'\n')
+        if status != b'SHCMDLINE_OK':
+            raise SystemExit('reader cmdline could not be read; refusing partition access')
+        selected = root_partition_from_cmdline(cmdline.decode())
+        if selected != root_partition:
+            raise SystemExit(f'reader targets {selected!r}, not {root_partition!r}: build its cmdline with '
+                             f'--append {ROOT_PARTITION_ARG}={root_partition}')
+        # Read the exact target again rather than trusting an old init's cached userdata log.
+        read_partition_region(run, root_partition, 'log', LOG_BLOCKS, LOG_BLOCKS)
+        data = pull('/run/log.bin')
+        (out / 'last-raw.gz').parent.mkdir(parents=True, exist_ok=True)
+        (out / 'last-raw.gz').write_bytes(data)
+        window = gzip.decompress(data)
+        run_dir = decode(window, out, expected_tag)
+        h = header(window)
+        if expected_tag and h['tag'].split(b'\0', 1)[0].decode(errors='replace') != expected_tag:
+            h['export_bytes'] = h['diag_bytes'] = 0
+
+        # Exports must remain entirely below the log window, on the same selected partition.
+        def region(first, size, name):
+            blocks = (size + BLOCK - 1) // BLOCK
+            below = h['export_below']
+            if not 0 <= first < below or blocks <= 0 or first + blocks > below:
+                raise SystemExit(f'{name} extent outside the reserved export region')
+            read_partition_region(run, root_partition, name, LOG_BLOCKS + below - first, blocks)
+            unpack_export(gzip.decompress(pull(f'/run/{name}.bin', 1800))[:size], run_dir, name)
+            run(f'rm -f /run/{name}.bin /run/l.gz')
+
+        # A region that fails to unpack still sends the tablet back to fastboot; the error is raised after.
         try:
+            if h.get('export_bytes') and h.get('export_below'):
+                region(h['export_first'], h['export_bytes'], 'export')
+            if h.get('diag_bytes') and h.get('export_below'):
+                region(h['diag_first'], h['diag_bytes'], 'diag')
+        finally:
             if reboot:
                 shell.port.send('/bin/rebootbl\n')
                 print('sent rebootbl: the tablet should come back in fastboot')
-        finally:
-            shell.close()
-    return run_dir
+        return run_dir
+    finally:
+        shell.close()
 
 
 def main():
@@ -333,6 +398,8 @@ def main():
     ap.add_argument('--decode', type=Path)
     ap.add_argument('--prev', type=Path, help="kern.unixnu_prev_log output: the previous run's log, copied by the next run")
     ap.add_argument('--expected-tag')
+    ap.add_argument('--root-partition', type=root_partition_name, default='userdata',
+                    help='exact GPT PARTNAME; match Linux --append ufs-root-partition=NAME (default: userdata)')
     a = ap.parse_args()
     if a.decode:
         decode(a.decode.read_bytes(), a.out, a.expected_tag)
@@ -340,7 +407,7 @@ def main():
     if a.prev:
         decode(prev_window(a.prev.read_bytes()), a.out, a.expected_tag)
         return
-    fetch(a.port or find_port(a.wait), a.out, not a.no_reboot, expected_tag=a.expected_tag)
+    fetch(a.port or find_port(a.wait), a.out, not a.no_reboot, expected_tag=a.expected_tag, root_partition=a.root_partition)
 
 
 if __name__ == '__main__':

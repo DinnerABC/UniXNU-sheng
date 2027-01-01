@@ -36,7 +36,7 @@ if not {'amss.bin', 'm3.bin', 'board-2.bin'} <= firmware_manifest.keys():
 shutil.rmtree(out / 'firmware', ignore_errors=True)
 (out / 'firmware').mkdir()
 for name, expected in firmware_manifest.items():
-    if name not in ('amss.bin', 'amss2.bin', 'm3.bin', 'board-2.bin'):
+    if name not in ('amss.bin', 'amss2.bin', 'm3.bin', 'board-2.bin', 'board.bin'):
         raise SystemExit("unsupported WCN7850 firmware name")
     source = firmware_source / name
     if source.is_file():

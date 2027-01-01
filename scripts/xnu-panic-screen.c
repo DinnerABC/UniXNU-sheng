@@ -213,8 +213,8 @@ static void text (struct ctx *g, const char *s)
 static void hex (struct ctx *g, const char *label, u64 v)
 {
   text (g, label);
-  put (g, '0');
-  put (g, 'x');
+  /* Fixed-width hexadecimal, without a redundant prefix. Keep the panic
+   * formatter inside the kernel's existing padding as diagnostics grow. */
   number (g, v, 16, 16, 1);
 }
 

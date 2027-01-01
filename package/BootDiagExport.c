@@ -18,6 +18,58 @@
 extern int boot_diag_request;
 extern volatile int boot_diag_status;
 SYSCTL_DECL(_kern);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern void sheng_pen_update(unsigned, unsigned);
+extern unsigned native_hid_pen_options(unsigned, bool);
+extern bool native_hid_pen_options_valid(unsigned);
+extern void native_hid_pen_keymap_ready(unsigned);
+extern void native_hid_pen_ble_telemetry(uint64_t out[6]) __attribute__((weak_import));
+// A bounded local preference only. This does not grant access to pen input.
+static int unixnu_pen_motion SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned enabled=0;
+  if(!PE_parse_boot_argn("touch-pen",&enabled,sizeof enabled) || enabled!=1)return ENOTSUP;
+  int value=(int)native_hid_pen_options(0,false);
+  const int result=sysctl_handle_int(oidp,&value,0,req);
+  if(result || !req->newptr)return result;
+  if(value<0 || !native_hid_pen_options_valid((unsigned)value))return EINVAL;
+  native_hid_pen_options((unsigned)value,true);
+  return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_motion, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_motion, "I", "Focus Pen scroll percent and stabilization level");
+
+static int unixnu_pen_ble_state SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned enabled = 0;
+  if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
+  uint64_t state[6] = {1, 0, 0, 0, 0, 0};
+  if (&native_hid_pen_ble_telemetry) native_hid_pen_ble_telemetry(state);
+  return SYSCTL_OUT(req, state, sizeof state);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_ble_state, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_ble_state, "S", "Read-only Focus Pen kernel BLE pressure and barrel telemetry");
+
+static int unixnu_pen_input SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned enabled = 0;
+  if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
+  if (!req->newptr || req->newlen != 2 * sizeof(uint32_t)) return EINVAL;
+  uint32_t sample[2];
+  const int result = SYSCTL_IN(req, sample, sizeof sample);
+  if (result) return result;
+  if(sample[0]>2)return EINVAL;
+  if(sample[0]==2) {
+    if(sample[1] && !native_hid_pen_options_valid(sample[1]))return EINVAL;
+    native_hid_pen_keymap_ready(sample[1]);return 0;
+  }
+  if(sample[1]>(sample[0]==0?8191u:7u))return EINVAL;
+  sheng_pen_update(sample[0], sample[1]);
+  return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_input, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_input, "S", "Local Focus Pen pressure and barrel state");
+#endif
 SYSCTL_INT(_kern, OID_AUTO, unixnu_diag_request, CTLFLAG_RW | CTLFLAG_LOCKED,
            &boot_diag_request, 0, "Request one enabled diagnostic export");
 SYSCTL_INT(_kern, OID_AUTO, unixnu_diag_status, CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -63,6 +115,59 @@ static int unixnu_fairplay_diag SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_fairplay_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fairplay_diag, "A",
             "SoftwareAES selector counters and vmm-hide telemetry");
 
+// Read-only live battery, charger and MiPPS auth counters (ShengBattery.cpp); reading never touches hardware or blocks.
+// Read with `sysctl -n kern.unixnu_charger_diag`.
+extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
+extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
+static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char text[1024];
+  size_t at = 0;
+  if (&native_battery_stats) {
+    const volatile int32_t *b = native_battery_stats;
+    int n = snprintf(text + at, sizeof text - at,
+                     "battery: st=%d pct=%d mv=%d ma=%d temp=%d fl=%x cyc=%d ans=%d to=%x ntf=%d usb=%d full=%d design=%d cycles=%d drop=%x refuse=%d\n",
+                     b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_battery_raw) {
+    const volatile int32_t *r = native_battery_raw;
+    int n = snprintf(text + at, sizeof text - at,
+                     "battery-raw: cap=%d g1=%d/%d g2=%d/%d temp=%d cur=%d valid=%x lastto=%d\n",
+                     r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_charger_stats) {
+    const volatile int32_t *c = native_charger_stats;
+    int n = snprintf(text + at, sizeof text - at,
+                     "charger: on=%d type=%d adap=%d real=%d icl=%d max=%d mv=%d ma=%d st=%d ct=%d lvl=%d fcc=%d w=%d auth=%x lim=%x res=%d\n",
+                     c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_charger_auth_stats) {
+    const volatile int32_t *a = native_charger_auth_stats;
+    int n = snprintf(text + at, sizeof text - at,
+                     "charger-auth: state=%d attach=%d result=%d last=%d gauges=%x adapter=%d pending=%x read=%d write=%d errors=%d timeout=%d retry=%d host=%d valid=%x\n",
+                     a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+    n = snprintf(text + at, sizeof text - at,
+                 "charger-pd: svid=%x pdo2=%x id=%x apdo=%d watts=%d fast=%d quick=%d pps_ptf=%d fg_fast=%d version=%x adapter_mv=%d adapter_temp=%d\n",
+                 a[14], a[15], a[16], a[17], a[18], a[19], a[20], a[21], a[28], a[29], a[30], a[31]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+    n = snprintf(text + at, sizeof text - at,
+                 "charger-pumps: ok=%d/%d bus_current=%d/%d bus_voltage=%d battery_voltage=%d\n",
+                 a[22], a[23], a[24], a[25], a[26], a[27]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (!at) return ENOTSUP;
+  text[at] = 0;
+  return SYSCTL_OUT(req, text, at + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_charger_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_charger_diag, "A",
+            "Read-only battery, charger and MiPPS auth telemetry");
+
 // The cached CPU sampler is independent of diagnostic export; reading never polls hardware or starts the governor.
 #include "CpuFreqSnapshot.h"
 extern size_t sheng_cpufreq_snapshot_text(char *, size_t) __attribute__((weak_import));
@@ -88,6 +193,96 @@ static int unixnu_cpufreq_lut SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_lut, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_cpufreq_lut, "S",
             "Cached raw SM8550 EPSS frequency LUT snapshot, version 2");
+
+extern int sheng_fp_status_text(char *, size_t) __attribute__((weak_import));
+static int unixnu_fingerprint SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!sheng_fp_status_text) return ENOTSUP;
+  char text[256];
+  const int n = sheng_fp_status_text(text, sizeof text);
+  if (n <= 0) return ENOTSUP;
+  return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_fingerprint, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fingerprint, "A",
+            "Read-only FPC1020 fingerprint hardware and QSEE channel status");
+
+extern volatile int32_t native_mic_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_mic_capture[8] __attribute__((weak_import));
+extern volatile uint32_t native_mic_capture_dbg[8] __attribute__((weak_import));
+extern volatile int32_t native_audio_stats[16] __attribute__((weak_import));
+static int unixnu_mic_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_mic_stats) return ENOTSUP;
+  char text[512];
+  const volatile int32_t *m = native_mic_stats;
+  const volatile int32_t *c = &native_mic_capture ? native_mic_capture : NULL;
+  const volatile uint32_t *d = &native_mic_capture_dbg ? native_mic_capture_dbg : NULL;
+  const int32_t dsp_status = &native_audio_stats ? native_audio_stats[1] : 0;
+  const int n = snprintf(text, sizeof text,
+                         "mic: st=%d prm=%x rail=%d swr=%x link=%x slaves=%x id=%x/%x scp=%x rdto=%d ms=%d dsp=%d\n"
+                         "capture: st=%d status=%d asked=%d back=%d bytes=%d peak=%d mean=%d nonzero=%d\n"
+                         "cap_dbg: h=%x rej=%u op=%x port=%x ah=%x sz=%u off=%u tok=%u\n",
+                         m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[9], m[14], m[15], dsp_status,
+                         c ? c[0] : 0, c ? c[1] : 0, c ? c[2] : 0, c ? c[3] : 0,
+                         c ? c[4] : 0, c ? c[5] : 0, c ? c[6] : 0, c ? c[7] : 0,
+                         d ? d[0] : 0u, d ? d[1] : 0u, d ? d[2] : 0u, d ? d[3] : 0u,
+                         d ? d[4] : 0u, d ? d[5] : 0u, d ? d[6] : 0u, d ? d[7] : 0u);
+  if (n <= 0) return ENOTSUP;
+  const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
+  return SYSCTL_OUT(req, text, len + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_mic_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_mic_diag, "A",
+            "Read-only microphone bring-up and AudioReach capture status");
+
+extern volatile uint32_t native_wifi_stats[29] __attribute__((weak_import));
+extern volatile uint32_t native_wifi_mhi[16] __attribute__((weak_import));
+extern struct {uint32_t stage, scans, frames, beacons, bss_seen; int last_err;} nw_wifi_stats __attribute__((weak_import));
+extern char native_wifi_note[128][112] __attribute__((weak_import));
+extern volatile uint32_t native_wifi_note_n __attribute__((weak_import));
+extern volatile uint32_t native_wifi_text_n __attribute__((weak_import));
+extern size_t nw_wifi_diag_summary(char *, size_t) __attribute__((weak_import));
+static int unixnu_wifi_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_wifi_stats) return ENOTSUP;
+  enum {kWifiDiagCap = 4096};
+  char *text = IOMallocData(kWifiDiagCap);
+  if (!text) return ENOMEM;
+  size_t at = 0;
+  const int st = (int)native_wifi_stats[0];
+  const uint32_t ep = native_wifi_stats[15];
+  const int mhi = &native_wifi_mhi ? (int)native_wifi_mhi[0] : 0;
+  const uint32_t nw_st = &nw_wifi_stats ? nw_wifi_stats.stage : 0;
+  const uint32_t scans = &nw_wifi_stats ? nw_wifi_stats.scans : 0;
+  const uint32_t frames = &nw_wifi_stats ? nw_wifi_stats.frames : 0;
+  const uint32_t beacons = &nw_wifi_stats ? nw_wifi_stats.beacons : 0;
+  const uint32_t bss = &nw_wifi_stats ? nw_wifi_stats.bss_seen : 0;
+  const int err = &nw_wifi_stats ? nw_wifi_stats.last_err : 0;
+  const uint32_t lines = &native_wifi_text_n ? native_wifi_text_n : 0;
+  const uint32_t notes = &native_wifi_note_n ? native_wifi_note_n : 0;
+  int n = snprintf(text + at, kWifiDiagCap - at,
+                   "wifi: st=%d ep=%08x mhi=%d nw_st=%u scans=%u frames=%u beacons=%u bss=%u err=%d lines=%u notes=%u\n",
+                   st, ep, mhi, nw_st, scans, frames, beacons, bss, err, lines, notes);
+  if (n > 0) at += (size_t)n < kWifiDiagCap - at ? (size_t)n : kWifiDiagCap - at - 1;
+  if (&nw_wifi_diag_summary && at + 1 < kWifiDiagCap) {
+    const size_t added = nw_wifi_diag_summary(text + at, kWifiDiagCap - at);
+    at += added < kWifiDiagCap - at ? added : kWifiDiagCap - at - 1;
+  }
+  if (&native_wifi_note && notes) {
+    const uint32_t show = notes > 24 ? 24 : notes;
+    const uint32_t start = notes - show;
+    for (uint32_t j = start; j < notes && at + 16 < kWifiDiagCap; ++j) {
+      n = snprintf(text + at, kWifiDiagCap - at, "note: %.110s\n", native_wifi_note[j % 128]);
+      if (n <= 0) break;
+      at += (size_t)n < kWifiDiagCap - at ? (size_t)n : kWifiDiagCap - at - 1;
+    }
+  }
+  text[at] = 0;
+  const int rc = SYSCTL_OUT(req, text, at + 1);
+  IOFreeData(text, kWifiDiagCap);
+  return rc;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_wifi_diag, "A",
+            "Read-only Wi-Fi bring-up, regulatory/5GHz channel state and recent driver notices");
 
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
