@@ -44,6 +44,8 @@
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
 #include <mach/mach_time.h>
+#include <string.h>
+#include "CpuFreqSnapshot.h"
 
 extern "C" {
 char native_cpufreq_row[120];
@@ -83,6 +85,7 @@ constexpr uint32_t kRegL3Vote = 0x90;
 constexpr unsigned kLutEntries = 40;
 constexpr uint32_t kXoKHz = 19200;        // bi_tcxo_div2
 constexpr uint32_t kGpllHalfKHz = 300000; // GPLL0 600 MHz / CLK_HW_DIV 2
+constexpr unsigned kDomainFirstCpu[3] = {0, 3, 7};
 
 struct Window {
     IOMemoryMap *map;
@@ -186,6 +189,94 @@ uint32_t gFloorKHz;
 unsigned gBoostMs, gFrameMs, gFramePct;
 bool gHidBoost = true;
 
+// Published independently of the diagnostic ring. Only the sampler touches EPSS; readers copy under gLock.
+struct DomainSnapshot {
+    uint32_t mapped, enabled, ready, stateKHz, voteKHz, voteValid;
+    uint32_t lutMinKHz, lutMaxKHz, minKHz, maxKHz, busyPm;
+};
+struct CpuSnapshot {
+    uint64_t sequence, sampleNs, intervalNs;
+    uint32_t mode, busyValid, flags, cpuBusyPm[kCpus];
+    DomainSnapshot domain[3];
+};
+struct LutBounds {uint32_t minKHz, maxKHz; bool read;};
+LutBounds gLutBounds[3];
+sheng_cpufreq_lut_snapshot gRawLutSnapshot;
+static_assert(sizeof(sheng_cpufreq_lut_domain) == 200 && sizeof(sheng_cpufreq_lut_snapshot) == 616, "CPU LUT snapshot ABI v2");
+CpuSnapshot gSnapshot;
+uint64_t gSnapshotSequence;
+IOLock *gSnapshotLock; // Release-published after the probe has initialized gLock and the first sample.
+
+void snapshotBegin(uint64_t t, uint64_t intervalNs, const uint32_t *cpuBusy, uint32_t flags) {
+    gSnapshot = {};
+    gSnapshot.sequence = ++gSnapshotSequence;
+    absolutetime_to_nanoseconds(t, &gSnapshot.sampleNs);
+    gSnapshot.intervalNs = intervalNs;
+    gSnapshot.mode = gMode;
+    gSnapshot.busyValid = cpuBusy != nullptr;
+    gSnapshot.flags = flags;
+    if (cpuBusy) for (unsigned c = 0; c < kCpus; ++c) gSnapshot.cpuBusyPm[c] = cpuBusy[c];
+}
+
+void captureRawLut(unsigned d) {
+    sheng_cpufreq_lut_domain &raw = gRawLutSnapshot.domain[d];
+    if (raw.flags & SHENG_CPUFREQ_LUT_FLAG_CAPTURED) return;
+    raw.first_cpu = kDomainFirstCpu[d];
+    raw.cpu_count = kDomainCpus[d];
+    raw.register_base = kDomainBase[d];
+    raw.sample_ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &raw.sample_ns);
+    raw.flags = SHENG_CPUFREQ_LUT_FLAG_CAPTURED | SHENG_CPUFREQ_LUT_FLAG_ENABLED;
+    raw.duplicate_frequency_index = SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX;
+    uint32_t previousKHz = 0;
+    for (unsigned i = 0; i < kLutEntries; ++i) {
+        const uint32_t row = rd32(gDomain[d].va, kRegFreqLut + i * 4);
+        const uint32_t khz = lutKHz(row);
+        raw.row[i] = row;
+        raw.row_count = i + 1;
+        if (i && khz == previousKHz &&
+            raw.duplicate_frequency_index == SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX) {
+            // Preserve the complete raw table. This is only a candidate end
+            // marker for comparison with the reference parser.
+            raw.duplicate_frequency_index = i;
+            raw.flags |= SHENG_CPUFREQ_LUT_FLAG_DUPLICATE_FREQUENCY;
+        }
+        previousKHz = khz;
+    }
+    raw.row_count = kLutEntries;
+}
+
+void snapshotDomain(unsigned d, bool enabled, bool ready, uint32_t busyPm) {
+    Window &w = gDomain[d];
+    DomainSnapshot &s = gSnapshot.domain[d];
+    s.mapped = w.va != 0;
+    s.enabled = enabled;
+    s.ready = enabled && ready;
+    LutBounds &bounds = gLutBounds[d];
+    if (enabled) captureRawLut(d);
+    if (enabled && !bounds.read) {
+        const sheng_cpufreq_lut_domain &raw = gRawLutSnapshot.domain[d];
+        const unsigned rows = raw.duplicate_frequency_index == SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX
+            ? raw.row_count : raw.duplicate_frequency_index;
+        for (unsigned i = 0; i < rows; ++i) {
+            const uint32_t row = raw.row[i], khz = lutKHz(row);
+            if (((row >> 16) & 7) == 1) continue;
+            if (!bounds.minKHz || khz < bounds.minKHz) bounds.minKHz = khz;
+            if (khz > bounds.maxKHz) bounds.maxKHz = khz;
+        }
+        bounds.read = true;
+    }
+    s.lutMinKHz = bounds.minKHz; s.lutMaxKHz = bounds.maxKHz;
+    if (gLevels[d].count) {
+        s.minKHz = gLevels[d].khz[0]; s.maxKHz = gLevels[d].khz[gLevels[d].count - 1];
+    }
+    s.busyPm = busyPm;
+    if (!enabled) return;
+    s.stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
+    s.voteValid = w.voted >= 0;
+    if (s.voteValid) s.voteKHz = w.votedKHz;
+}
+
 void buildLevels(unsigned d) {
     Levels &l = gLevels[d];
     l.count = 0;
@@ -266,11 +357,13 @@ void governorThread(void *, wait_result_t) {
         if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
         const bool boost = t < boostEnd;
         uint64_t busy[3] = {};   // per mille of the busiest CPU
+        uint32_t cpuBusy[kCpus] = {};
         for (unsigned c = 0; c < kCpus; ++c) {
             const uint64_t idle = sheng_cpu_idle_mach((int)c), di = idle - lastIdle[c];
             lastIdle[c] = idle;
             const uint64_t b = di >= dt ? 0 : (dt - di) * 1000 / dt;
             const int d = kCpuDomain[c];
+            cpuBusy[c] = (uint32_t)b;
             if (b > busy[d]) busy[d] = b;
         }
         uint64_t ns = 0;
@@ -280,13 +373,17 @@ void governorThread(void *, wait_result_t) {
         rec.abs = t;
         rec.flags = (boost ? 1 : 0) | (framing ? 2 : 0);
         IOLockLock(gLock);
+        snapshotBegin(t, ns, cpuBusy, rec.flags);
         for (unsigned d = 0; d < 3; ++d) {
             Window &w = gDomain[d];
-            if (!w.va || !(rd32(w.va, kRegEnable) & 1)) continue;
+            if (!w.va || !(rd32(w.va, kRegEnable) & 1)) {
+                snapshotDomain(d, false, false, (uint32_t)busy[d]);
+                continue;
+            }
             Levels &l = gLevels[d];
             if (!ready[d]) {
                 buildLevels(d);
-                if (!l.count) continue;
+                if (!l.count) {snapshotDomain(d, true, false, (uint32_t)busy[d]); continue;}
                 w.preKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
                 cur[d] = l.count - 1;
                 setLevel(d, cur[d]);
@@ -330,8 +427,9 @@ void governorThread(void *, wait_result_t) {
             }
             khzNs[d] += (uint64_t)l.khz[cur[d]] / 1000 * ns;
             busyNs[d] += busy[d] * ns / 10;
+            snapshotDomain(d, true, ready[d], (uint32_t)busy[d]);
             rec.vote_mhz[d] = (uint16_t)(l.khz[cur[d]] / 1000);
-            rec.state_mhz[d] = (uint16_t)((rd32(w.va, kRegDomainState) & 0xff) * kXoKHz / 1000);
+            rec.state_mhz[d] = (uint16_t)(gSnapshot.domain[d].stateKHz / 1000);
             rec.busy_pm[d] = (uint16_t)busy[d];
         }
         IOLockUnlock(gLock);
@@ -356,6 +454,55 @@ void governorThread(void *, wait_result_t) {
 }
 }
 
+extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
+    if (!out || !capacity) return 0;
+    CpuSnapshot s = {};
+    if (IOLock *lock = __atomic_load_n(&gSnapshotLock, __ATOMIC_ACQUIRE)) {
+        IOLockLock(lock);
+        s = gSnapshot;
+        IOLockUnlock(lock);
+    }
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    const uint64_t ageNs = s.sequence && nowNs >= s.sampleNs ? nowNs - s.sampleNs : 0;
+    size_t n = (size_t)snprintf(out, capacity,
+        "version=1 available=%u sequence=%llu sample_ns=%llu age_ns=%llu interval_ns=%llu mode=%u busy_valid=%u touch_boost=%u frame_floor=%u\n",
+        s.sequence != 0, (unsigned long long)s.sequence, (unsigned long long)s.sampleNs,
+        (unsigned long long)ageNs, (unsigned long long)s.intervalNs, s.mode, s.busyValid, s.flags & 1, (s.flags >> 1) & 1);
+    const char *const cpus[] = {"0-2", "3-6", "7"}, *const cores[] = {"A510/E", "A715+A710/P", "X3/P"};
+    for (unsigned d = 0; d < 3 && n < capacity; ++d) {
+        const DomainSnapshot &v = s.domain[d];
+        n += (size_t)snprintf(out + n, capacity - n,
+            "d%u cpus=%s cores=%s mapped=%u enabled=%u ready=%u state_khz=%u vote_khz=%u vote_valid=%u busy_pm=%u lut_min_khz=%u lut_max_khz=%u min_khz=%u max_khz=%u\n",
+            d, cpus[d], cores[d], v.mapped, v.enabled, v.ready, v.stateKHz, v.voteKHz, v.voteValid, v.busyPm,
+            v.lutMinKHz, v.lutMaxKHz, v.minKHz, v.maxKHz);
+    }
+    if (n < capacity) n += (size_t)snprintf(out + n, capacity - n,
+        "cpu_busy_pm=%u,%u,%u,%u,%u,%u,%u,%u\n",
+        s.cpuBusyPm[0], s.cpuBusyPm[1], s.cpuBusyPm[2], s.cpuBusyPm[3],
+        s.cpuBusyPm[4], s.cpuBusyPm[5], s.cpuBusyPm[6], s.cpuBusyPm[7]);
+    return n < capacity ? n + 1 : capacity; // Include the NUL for CTLTYPE_STRING and size-only sysctl queries.
+}
+
+extern "C" size_t sheng_cpufreq_lut_snapshot_copy(void *out, size_t capacity) {
+    if (!out || capacity < sizeof(sheng_cpufreq_lut_snapshot)) return 0;
+    sheng_cpufreq_lut_snapshot snapshot = {};
+    snapshot.version = SHENG_CPUFREQ_LUT_VERSION;
+    snapshot.byte_size = sizeof(snapshot);
+    snapshot.domain_count = SHENG_CPUFREQ_LUT_DOMAINS;
+    snapshot.entries_per_domain = SHENG_CPUFREQ_LUT_ENTRIES;
+    for (unsigned d = 0; d < SHENG_CPUFREQ_LUT_DOMAINS; ++d)
+        snapshot.domain[d].duplicate_frequency_index = SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX;
+    if (IOLock *lock = __atomic_load_n(&gSnapshotLock, __ATOMIC_ACQUIRE)) {
+        IOLockLock(lock);
+        for (unsigned d = 0; d < SHENG_CPUFREQ_LUT_DOMAINS; ++d)
+            snapshot.domain[d] = gRawLutSnapshot.domain[d];
+        IOLockUnlock(lock);
+    }
+    memcpy(out, &snapshot, sizeof(snapshot));
+    return sizeof(snapshot);
+}
+
 extern "C" void sheng_cpufreq_poll(void) {
     if (!gMode || !gLock) return;
     IOLockLock(gLock);
@@ -366,6 +513,11 @@ extern "C" void sheng_cpufreq_poll(void) {
     }
     if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();
     refreshRow();
+    if (gMode < 4 || !gSnapshot.sequence) {
+        snapshotBegin(mach_absolute_time(), 0, nullptr, 0);
+        for (unsigned d = 0; d < 3; ++d)
+            snapshotDomain(d, gDomain[d].va && (rd32(gDomain[d].va, kRegEnable) & 1), false, 0);
+    }
     native_cpufreq_stage = 2;
     IOLockUnlock(gLock);
 }
@@ -387,12 +539,15 @@ extern "C" void sheng_cpufreq_probe(void) {
     if (!mode || gLock) return;
     gLock = IOLockAlloc();
     if (!gLock) return;
+    for (unsigned d = 0; d < SHENG_CPUFREQ_LUT_DOMAINS; ++d)
+        gRawLutSnapshot.domain[d].duplicate_frequency_index = SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX;
     native_cpufreq_stage = 1;
     gCapKHz = capMHz * 1000;
     for (unsigned d = 0; d < 3; ++d) mapWindow(gDomain[d], kDomainBase[d]);
     if (mode >= 3) mapWindow(gL3, kL3Base);
     gMode = mode;
     sheng_cpufreq_poll();
+    __atomic_store_n(&gSnapshotLock, gLock, __ATOMIC_RELEASE);
     if (mode >= 4) {
         thread_t thread = nullptr;
         if (kernel_thread_start(governorThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
