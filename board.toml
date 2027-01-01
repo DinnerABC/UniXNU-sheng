@@ -335,12 +335,6 @@ ramdisk_max_bytes = 199229440
   "dyld_shared_cache_arm64e.11,7389ac4,cbce2794,7bd32294",
 ]
 
-["os_overrides"."macos-27.3-26C5035r"."payload"."install"]
-"title" = "Initialize macOS Data and boot"
-"confirm" = "Erase macOS Data and initialize it from this installation seed?"
-"confirm_titles" = ["Initialize Data and boot"]
-"confirm_args" = ["data-reset=1 aks-data-identity=2"]
-
 ["os_overrides"."macos-27.3-26C5035r"."payload"."adt"]
 # T6050, the chip of Mac17,11.
 "chip_id" = "6050"
