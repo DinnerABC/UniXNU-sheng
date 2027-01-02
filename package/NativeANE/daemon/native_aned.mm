@@ -29,9 +29,23 @@
 
 enum {
     QCOM_CDSP_SEL_INIT_CREATE     = 2U,
+    QCOM_CDSP_SEL_ALLOC_DMA       = 3U,
     QCOM_CDSP_SEL_INVOKE          = 5U,
     QCOM_CDSP_SEL_LISTENER_START  = 12U,
     QCOM_CDSP_SEL_BIND_NATIVE_ANE = 14U,
+};
+
+struct qcom_cdsp_alloc_dma_req {
+    uint64_t size;
+    uint32_t flags;
+    uint32_t reserved;
+};
+
+struct qcom_cdsp_alloc_dma_out {
+    uint32_t handle;
+    uint32_t iova;
+    uint64_t dsp_addr;
+    uint64_t size;
 };
 
 struct qcom_cdsp_attach_req {
@@ -45,8 +59,8 @@ struct qcom_cdsp_attach_req {
 
 struct qcom_cdsp_attach_out {
     int32_t  dsp_retval;
+    int32_t  client_id;
     uint32_t pd;
-    uint32_t cid;
     uint32_t reserved;
 };
 
@@ -69,7 +83,6 @@ struct qcom_cdsp_invoke_req {
 struct qcom_cdsp_invoke_out {
     int32_t  dsp_retval;
     int32_t  transport_rc;
-    uint64_t elapsed_us;
 };
 
 struct qcom_cdsp_listener_img {
@@ -86,7 +99,6 @@ struct qcom_cdsp_listener_req {
 struct qcom_cdsp_listener_out {
     int32_t  dsp_retval;
     uint32_t handle;
-    uint32_t reserved[2];
 };
 
 // ---- AppleVirtIONeuralEngineDevice ABI subset (matches NativeVirtAne.h) ----
@@ -295,11 +307,32 @@ static bool setupCdsp(const std::string &skelPath, io_connect_t &cdspConn, uint3
     struct qcom_cdsp_attach_req areq = {};
     areq.pd    = QCOM_CDSP_PD_USER;
     areq.attrs = QCOM_FASTRPC_MODE_UNSIGNED;
+    std::string shellPath = findFile("NATIVE_ANE_SHELL", {
+        "/Library/UniXNU/fastrpc_shell_unsigned_3",
+        "/usr/local/lib/hexagon/fastrpc_shell_unsigned_3",
+        "/private/var/ngpu/bin/fastrpc_shell_unsigned_3",
+    });
+    std::vector<uint8_t> shellBytes;
+    if (!shellPath.empty() && readFileBytes(shellPath, shellBytes)) {
+        struct qcom_cdsp_alloc_dma_req dreq = { shellBytes.size(), 0U, 0U };
+        struct qcom_cdsp_alloc_dma_out dout = {};
+        size_t doutSz = sizeof(dout);
+        if (IOConnectCallStructMethod(cdspConn, QCOM_CDSP_SEL_ALLOC_DMA, &dreq, sizeof(dreq), &dout, &doutSz) == KERN_SUCCESS && dout.handle) {
+            mach_vm_address_t shAddr = 0;
+            mach_vm_size_t shMapSz = 0;
+            if (IOConnectMapMemory64(cdspConn, dout.handle, mach_task_self(), &shAddr, &shMapSz, kIOMapAnywhere) == KERN_SUCCESS && shAddr && shMapSz >= shellBytes.size()) {
+                memcpy((void *)shAddr, shellBytes.data(), shellBytes.size());
+                areq.file_handle = dout.handle;
+                areq.file_size   = (uint32_t)shellBytes.size();
+            }
+        }
+    }
     struct qcom_cdsp_attach_out aout = {};
     size_t aoutSz = sizeof(aout);
     kr = IOConnectCallStructMethod(cdspConn, QCOM_CDSP_SEL_INIT_CREATE, &areq, sizeof(areq), &aout, &aoutSz);
     if (kr != KERN_SUCCESS || aout.dsp_retval != 0 || aout.pd != QCOM_CDSP_PD_USER) {
-        fprintf(stderr, "native-aned: INIT_CREATE failed kr=0x%x rv=%d pd=%u\n", kr, aout.dsp_retval, aout.pd);
+        fprintf(stderr, "native-aned: INIT_CREATE failed kr=0x%x rv=%d cid=%d pd=%u shell=%s\n",
+                kr, aout.dsp_retval, aout.client_id, aout.pd, shellPath.c_str());
         return false;
     }
     struct qcom_cdsp_listener_req lreq = {};
@@ -318,8 +351,6 @@ static bool setupCdsp(const std::string &skelPath, io_connect_t &cdspConn, uint3
     uint32_t out0[2] = { 0U, 0U };
     char dlerr[256]  = {};
     struct qcom_cdsp_invoke_req ireq = {};
-    ireq.handle     = QCOM_FRPC_HDL_REMOTECTL1;
-    ireq.sc         = 0x02020200U;
     ireq.nbufs      = 4U;
     ireq.timeout_ms = 5000U;
     ireq.args[0].ptr = (uint64_t)(uintptr_t)in0;   ireq.args[0].len = sizeof(in0);
@@ -328,9 +359,25 @@ static bool setupCdsp(const std::string &skelPath, io_connect_t &cdspConn, uint3
     ireq.args[3].ptr = (uint64_t)(uintptr_t)dlerr; ireq.args[3].len = sizeof(dlerr);
     struct qcom_cdsp_invoke_out iout = {};
     size_t ioutSz = sizeof(iout);
-    kr = IOConnectCallStructMethod(cdspConn, QCOM_CDSP_SEL_INVOKE, &ireq, sizeof(ireq), &iout, &ioutSz);
-    if (kr != KERN_SUCCESS || iout.transport_rc != 0 || iout.dsp_retval != 0 || out0[1] != 0 || out0[0] <= 2U || out0[0] == 8U) {
-        fprintf(stderr, "native-aned: remotectl1 open failed kr=0x%x trc=%d rv=%d out=(%u,%u) dlerr=%s\n",
+    const struct { uint32_t h; uint32_t sc; } tries[2] = {
+        { 0U, 0x00020200U },
+        { QCOM_FRPC_HDL_REMOTECTL1, 0x02020200U },
+    };
+    bool opened = false;
+    for (int t = 0; t < 2; ++t) {
+        out0[0] = out0[1] = 0U;
+        memset(dlerr, 0, sizeof(dlerr));
+        ireq.handle = tries[t].h;
+        ireq.sc     = tries[t].sc;
+        ioutSz      = sizeof(iout);
+        kr = IOConnectCallStructMethod(cdspConn, QCOM_CDSP_SEL_INVOKE, &ireq, sizeof(ireq), &iout, &ioutSz);
+        if (kr == KERN_SUCCESS && iout.transport_rc == 0 && iout.dsp_retval == 0 && out0[1] == 0 && out0[0] > 2U && out0[0] != 8U) {
+            opened = true;
+            break;
+        }
+    }
+    if (!opened) {
+        fprintf(stderr, "native-aned: remotectl open failed kr=0x%x trc=%d rv=%d out=(%u,%u) dlerr=%s\n",
                 kr, iout.transport_rc, iout.dsp_retval, out0[0], out0[1], dlerr);
         return false;
     }
