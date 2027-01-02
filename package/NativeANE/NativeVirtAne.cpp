@@ -1268,6 +1268,16 @@ AneUC::submit(uint32_t selector, IOExternalMethodArguments *a)
         tryNative(this, a, static_cast<uint32_t>(length), outStructCap, nativeResult))
         return nativeResult;
 
+    if (selector == 0x11U) {
+        static uint32_t sValLogs = 0U;
+        if (__atomic_fetch_add(&sValLogs, 1U, __ATOMIC_RELAXED) < 8U) {
+            char pname[32] = {};
+            proc_selfname(pname, sizeof(pname));
+            printf("NativeANE: sel=0x11 VALIDATE proc=%s inSz=%llu outCap=%u\n",
+                   pname, static_cast<unsigned long long>(length), outStructCap);
+        }
+    }
+
     __atomic_fetch_add(&gCallsRelay, 1U, __ATOMIC_RELAXED);
 
     uint32_t timeoutMs = __atomic_load_n(&gTimeoutMs, __ATOMIC_ACQUIRE);
@@ -1785,6 +1795,29 @@ AneUC::externalMethod(
 
     if (role == BAN_CLIENT_DAEMON) {
         switch (selector) {
+        case NA_LOAD: {
+            if (!a->structureInput || a->structureInputDescriptor ||
+                a->structureInputSize < sizeof(NaPlan) ||
+                a->structureInputSize > BAN_INPUT_MAX ||
+                !a->structureOutput || a->structureOutputSize < sizeof(uint64_t)) {
+                return kIOReturnBadArgument;
+            }
+            uint64_t token = 0ULL;
+            const IOReturn rc = installPlan(
+                this, ownerTask,
+                static_cast<NaPlan *>(const_cast<void *>(a->structureInput)),
+                a->structureInputSize, &token);
+            if (rc != kIOReturnSuccess) return rc;
+            memcpy(a->structureOutput, &token, sizeof(token));
+            a->structureOutputSize = sizeof(token);
+            return kIOReturnSuccess;
+        }
+
+        case NA_RELEASE: {
+            if (a->scalarInputCount != 1U) return kIOReturnBadArgument;
+            return removePlan(this, a->scalarInput[0]);
+        }
+
         case BAN_WAIT_REQ:
             return waitRequest(a);
 

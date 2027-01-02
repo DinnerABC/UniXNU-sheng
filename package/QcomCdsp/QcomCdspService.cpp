@@ -14,6 +14,7 @@
 
 #include "QcomCdsp.h"
 #include "QcomCdspAbi.h"
+#include "../NativeANE/kernel/Platform.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void baldur_cdsp_meta_init(void)
@@ -36,6 +37,7 @@ class BaldurCdspUserClient : public IOUserClient {
 	OSDeclareDefaultStructors(BaldurCdspUserClient)
 	IOLock *gate_ = nullptr;
 	void *sess_ = nullptr;
+	bool aneBound_ = false;
 
 	void closeSession() {
 		if (!gate_) return;
@@ -44,7 +46,10 @@ class BaldurCdspUserClient : public IOUserClient {
 		IOLockLock(gate_);
 		void *session = sess_;
 		sess_ = nullptr;
+		const bool wasBound = aneBound_;
+		aneBound_ = false;
 		IOLockUnlock(gate_);
+		if (wasBound) (void)naSetTransport({nullptr, 0ULL});
 		if (session) baldur_cdsp_session_close(session);
 	}
 public:
@@ -206,6 +211,19 @@ private:
 			const int rc = baldur_cdsp_session_listener_start(sess_, req, out);
 			args->structureOutputSize = sizeof(*out);
 			return rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
+		}
+		case BALDUR_CDSP_SEL_BIND_NATIVE_ANE: {
+			if (args->scalarInputCount != 1U) return kIOReturnBadArgument;
+			const uint64_t handle = args->scalarInput[0];
+			if (handle > 0xFFFFFFFFULL) return kIOReturnBadArgument;
+			if (handle == 0ULL) {
+				const IOReturn rc = naSetTransport({nullptr, 0U});
+				if (rc == kIOReturnSuccess) aneBound_ = false;
+				return rc;
+			}
+			const IOReturn rc = naSetTransport({sess_, static_cast<uint32_t>(handle)});
+			if (rc == kIOReturnSuccess) aneBound_ = true;
+			return rc;
 		}
 		default:
 			return kIOReturnUnsupported;

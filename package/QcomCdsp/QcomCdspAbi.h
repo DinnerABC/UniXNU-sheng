@@ -32,6 +32,7 @@ enum baldur_cdsp_selector {
 	BALDUR_CDSP_SEL_IMPORT_INPUT  = 9U,
 	BALDUR_CDSP_SEL_LISTENER_START = 12U,
 	BALDUR_CDSP_SEL_DIRECT_PLAN = 13U,
+	BALDUR_CDSP_SEL_BIND_NATIVE_ANE = 14U,
 };
 
 /* Protection Domain types matching Qualcomm FastRPC */
