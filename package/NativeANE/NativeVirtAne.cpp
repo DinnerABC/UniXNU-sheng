@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 /*
- * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
+ * Qualcomm Hexagon CDSP / NativeANE (UniXNU generic)
  * Virtual Apple Neural Engine IOKit device ("AppleVirtIONeuralEngineDevice")
  * bridging stock macOS 27.3 AppleNeuralEngine.framework (_ANEVirtualClient)
- * to userspace baldur-aned -> Hexagon HTP v81 NPU / Adreno 840 Metal fallback.
+ * to kernel-direct NativeANE -> Qualcomm Hexagon HTP CDSP.
  *
- * Opt-in via boot-arg `baldur-ane=1` or `sysctl -w hw.baldur_ane_enable=1`.
+ * Opt-in via boot-arg `native-ane=1` or `sysctl -w hw.native_ane_enable=1`.
  * Deferred MetaClass constructor (__GLOBAL__sub_I_NativeVirtAne.cpp); zero
  * allocations or threads when disabled; rejects WindowServer synchronous calls.
  */
@@ -40,9 +40,9 @@
 #include <IOKit/IODeviceTreeSupport.h>
 
 extern "C" {
-extern IOReturn (*baldur_ane_scratch_call)(IOUserClient *, IOExternalMethodArguments *);
-extern void (*baldur_ane_scratch_drop)(IOUserClient *, uint32_t);
-IOReturn baldur_ane_prepare_surface(IOUserClient *, IOExternalMethodArguments *);
+extern IOReturn (*native_ane_scratch_call)(IOUserClient *, IOExternalMethodArguments *);
+extern void (*native_ane_scratch_drop)(IOUserClient *, uint32_t);
+IOReturn native_ane_prepare_surface(IOUserClient *, IOExternalMethodArguments *);
 void          proc_selfname(char *, int);
 int           proc_selfpid(void);
 ipc_space_t   get_task_ipcspace(task_t task);
@@ -50,7 +50,7 @@ kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 }
 extern kmod_info_t g_kernel_kmod_info;
 
-extern "C" void baldur_ane_meta_init(void)
+extern "C" void native_ane_meta_init(void)
     __asm__("__GLOBAL__sub_I_NativeVirtAne.cpp");
 
 class AppleVirtIONeuralEngineDevice;
@@ -374,7 +374,7 @@ struct AneScratch {
         a.scalarInputCount=2;
         a.scalarOutput=&port;
         a.scalarOutputCount=1;
-        if (baldur_ane_prepare_surface(client,&a)!=kIOReturnSuccess || !port) return;
+        if (native_ane_prepare_surface(client,&a)!=kIOReturnSuccess || !port) return;
         auto *buf=static_cast<uint8_t *>(IOMallocZeroData(kSurfLockResultBytes));
         if (buf) {
             IOReturn kr=aneSurfaceMethod(pool,kSurfSelLookupFromPort,&port,1,
@@ -408,7 +408,7 @@ struct AneScratch {
             a.structureOutput=s.result;
             a.structureOutputSize=sizeof(s.result);
             bzero(s.result,sizeof(s.result));
-            kr=baldur_ane_prepare_surface(client,&a);
+            kr=native_ane_prepare_surface(client,&a);
             (void)mach_port_deallocate(get_task_ipcspace(current_task()),(mach_port_name_t)port);
             if (kr!=kIOReturnSuccess) return false;
             uint64_t va=0,len=0,offset=0;
@@ -485,7 +485,7 @@ struct AneScratch {
             bzero(s.result,sizeof(s.result));
             a.structureOutput=s.result;
             a.structureOutputSize=sizeof(s.result);
-            IOReturn rc=baldur_ane_prepare_surface(client,&a);
+            IOReturn rc=native_ane_prepare_surface(client,&a);
             if (rc!=kIOReturnSuccess) {
                 __atomic_fetch_add(&gPrepFail,1U,__ATOMIC_RELAXED);
                 break;
@@ -1024,7 +1024,7 @@ struct NativeSlot {
     unsigned used;
     bool retired;
 };
-static NativeSlot *gPlans[4], *gRunning;
+static NativeSlot *gPlans[16], *gRunning;
 static NaTransport gTransport;
 static uint64_t gToken = 0x4e41000000000000ULL;
 
@@ -1106,17 +1106,18 @@ static IOMemoryDescriptor *acquireTensor(void *ctx, unsigned index, unsigned id,
 static IOReturn installPlan(IOUserClient *installer, task_t task, NaPlan *packet,
                             size_t size, uint64_t *token)
 {
-    if (!installer || task != current_task() || !token) return kIOReturnBadArgument;
+    if (!installer || (task && task != current_task()) || !token) return kIOReturnBadArgument;
     IOLockLock(gLock);
     const uint64_t generation = gGeneration;
     const uint64_t key = ++gToken;
     const bool ready = aneEnabled() && gTransport.session;
+    const bool isDaemon = (installer == gDaemon);
     IOLockUnlock(gLock);
     if (!ready) return kIOReturnNotReady;
 
     auto slot = static_cast<NativeSlot *>(IOMallocZero(sizeof(NativeSlot)));
     if (!slot) return kIOReturnNoMemory;
-    slot->task = task;
+    slot->task = isDaemon ? nullptr : task;
     slot->installer = installer;
     slot->generation = generation;
     slot->provider.owner = slot;
@@ -1131,8 +1132,9 @@ static IOReturn installPlan(IOUserClient *installer, task_t task, NaPlan *packet
     NativeSlot **space = nullptr;
     rc = kIOReturnNoResources;
     for (auto &entry : gPlans) {
-        if (!entry) space = &entry;
-        else if (entry->installer == installer) {
+        if (!entry) {
+            if (!space) space = &entry;
+        } else if (!isDaemon && entry->installer == installer) {
             space = nullptr;
             rc = kIOReturnExclusiveAccess;
             break;
@@ -1160,7 +1162,7 @@ static bool tryNative(AneUC *client, IOExternalMethodArguments *a, uint32_t leng
     IOLockLock(gLock);
     bool eligible = false;
     for (auto slot : gPlans)
-        if (slot && slot->task == current_task() && slot->generation == client->generation)
+        if (slot && (!slot->task || slot->task == current_task()) && slot->generation == client->generation)
             eligible = true;
     IOLockUnlock(gLock);
     if (!eligible) return false;
@@ -1180,15 +1182,20 @@ static bool tryNative(AneUC *client, IOExternalMethodArguments *a, uint32_t leng
     uint64_t token;
     memcpy(&token, input, sizeof(token));
     NativeSlot *hit = nullptr;
+    bool daemonShared = false;
     IOLockLock(gLock);
     for (auto slot : gPlans) {
-        if (slot && slot->task == current_task() && slot->generation == client->generation &&
+        if (slot && (!slot->task || slot->task == current_task()) && slot->generation == client->generation &&
             slot->model.queue.token == token) { hit = slot; break; }
     }
     const bool matched = hit != nullptr;
     bool run = matched && !gRunning && aneLive(client) && capacity >= 48;
     if (run) {
         gRunning = hit;
+        if (!hit->task) {
+            hit->task = current_task();
+            daemonShared = true;
+        }
         hit->provider.transport = gTransport;
     }
     IOLockUnlock(gLock);
@@ -1222,6 +1229,7 @@ static bool tryNative(AneUC *client, IOExternalMethodArguments *a, uint32_t leng
     }
     OSSafeReleaseNULL(hit->holder);
     IOLockLock(gLock);
+    if (daemonShared) hit->task = nullptr;
     gRunning = nullptr;
     bool retired = hit->retired;
     IOLockUnlock(gLock);
@@ -1796,18 +1804,30 @@ AneUC::externalMethod(
     if (role == BAN_CLIENT_DAEMON) {
         switch (selector) {
         case NA_LOAD: {
-            if (!a->structureInput || a->structureInputDescriptor ||
-                a->structureInputSize < sizeof(NaPlan) ||
-                a->structureInputSize > BAN_INPUT_MAX ||
+            const uint64_t inSize = a->structureInputDescriptor
+                ? static_cast<uint64_t>(a->structureInputDescriptor->getLength())
+                : static_cast<uint64_t>(a->structureInputSize);
+            if (inSize < sizeof(NaPlan) ||
+                inSize > (16ULL * 1024ULL * 1024ULL) ||
                 !a->structureOutput || a->structureOutputSize < sizeof(uint64_t)) {
                 return kIOReturnBadArgument;
             }
+            auto *copy = static_cast<uint8_t *>(IOMallocData(static_cast<size_t>(inSize)));
+            if (!copy) return kIOReturnNoMemory;
+            const IOReturn rrc = readStructInput(a, copy, static_cast<uint32_t>(inSize));
+            if (rrc != kIOReturnSuccess) {
+                IOFreeData(copy, static_cast<size_t>(inSize));
+                return rrc;
+            }
             uint64_t token = 0ULL;
             const IOReturn rc = installPlan(
-                this, ownerTask,
-                static_cast<NaPlan *>(const_cast<void *>(a->structureInput)),
-                a->structureInputSize, &token);
-            if (rc != kIOReturnSuccess) return rc;
+                this, nullptr,
+                reinterpret_cast<NaPlan *>(copy),
+                static_cast<size_t>(inSize), &token);
+            if (rc != kIOReturnSuccess) {
+                IOFreeData(copy, static_cast<size_t>(inSize));
+                return rc;
+            }
             memcpy(a->structureOutput, &token, sizeof(token));
             a->structureOutputSize = sizeof(token);
             return kIOReturnSuccess;
@@ -1851,7 +1871,7 @@ AneUC::externalMethod(
             ready = true;
             IOLockUnlock(gLock);
 
-            printf("BALDUR ANE: daemon ready ver=%u cap=0x%llx board=0x%llx arch=%s var=%s outSurf=0x%llx\n",
+            printf("NativeANE: daemon ready ver=%u cap=0x%llx board=0x%llx arch=%s var=%s outSurf=0x%llx\n",
                    cfg.interfaceVersion,
                    static_cast<unsigned long long>(cfg.capabilityMask ? cfg.capabilityMask : 0x4ULL),
                    static_cast<unsigned long long>(cfg.boardType),
@@ -1907,7 +1927,7 @@ AneUC::externalMethod(
             if (n < 4U) {
                 char pname[32] = {};
                 proc_selfname(pname, sizeof(pname));
-                printf("BALDUR ANE: sel=0x0f proc=%s inSz=%u outCap=%u\n",
+                printf("NativeANE: sel=0x0f proc=%s inSz=%u outCap=%u\n",
                        pname, a->structureInputSize, capacity);
             }
             if (capacity < sizeof(BanVersionInfo)) return kIOReturnNoSpace;
@@ -1930,7 +1950,7 @@ AneUC::externalMethod(
         if (n12 < 4U) {
             char pname[32] = {};
             proc_selfname(pname, sizeof(pname));
-            printf("BALDUR ANE: sel=0x12 proc=%s outCap=%u\n", pname, capacity);
+            printf("NativeANE: sel=0x12 proc=%s outCap=%u\n", pname, capacity);
         }
         if (capacity < sizeof(BanDeviceInfo)) return kIOReturnNoSpace;
 
@@ -1948,7 +1968,7 @@ AneUC::externalMethod(
         return kIOReturnSuccess;
     }
 
-    /* Relay ALL operational virtual ANE selectors (0x10..0x1e) cleanly to baldur-aned */
+    /* Relay ALL operational virtual ANE selectors (0x10..0x1e) cleanly to native-aned */
     if (selector >= BAN_DICTIONARY && selector <= BAN_RELAY_MAX) {
         return submit(selector, a);
     }
@@ -1988,15 +2008,15 @@ publishAne()
     if (gMetaState == 0U) {
         void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
         if (!handle) return EIO;
-        baldur_ane_meta_init();
+        native_ane_meta_init();
         const OSReturn rc = OSMetaClass::postModLoad(handle);
         if (rc != kOSReturnSuccess) {
             gMetaState = 2U;
             return EIO;
         }
         gMetaState = 1U;
-        __atomic_store_n(&baldur_ane_scratch_call,&aneScratchCall,__ATOMIC_RELEASE);
-        __atomic_store_n(&baldur_ane_scratch_drop,&aneScratchDrop,__ATOMIC_RELEASE);
+        __atomic_store_n(&native_ane_scratch_call,&aneScratchCall,__ATOMIC_RELEASE);
+        __atomic_store_n(&native_ane_scratch_drop,&aneScratchDrop,__ATOMIC_RELEASE);
     }
 
     IOService *resources = IOService::getResourceService();
@@ -2009,13 +2029,13 @@ publishAne()
         return ENOMEM;
     }
 
-    device->setName(BALDUR_ANE_SERVICE);
-    device->setProperty("IOClass", BALDUR_ANE_SERVICE);
+    device->setName(NATIVE_ANE_SERVICE);
+    device->setProperty("IOClass", NATIVE_ANE_SERVICE);
     device->setProperty("IOProviderClass", "IOResources");
-    device->setProperty("IOMatchCategory", BALDUR_ANE_SERVICE);
+    device->setProperty("IOMatchCategory", NATIVE_ANE_SERVICE);
     device->setProperty("IOUserClientClass", "AppleVirtIONeuralEngineDeviceUserClient");
     device->setProperty("NativeANEABI", 3ULL, 32U);
-    device->setProperty("BaldurANEABI", 3ULL, 32U);
+    device->setProperty("NativeANEABI", 3ULL, 32U);
 
     if (!device->attach(resources)) {
         device->release();
@@ -2035,7 +2055,7 @@ publishAne()
 
     device->registerService();
     publishScheduler(device);
-    printf("BALDUR ANE: virtual service %s published (ABI v2)\n", BALDUR_ANE_SERVICE);
+    printf("NativeANE: virtual service %s published (ABI v2)\n", NATIVE_ANE_SERVICE);
     return 0;
 }
 
@@ -2189,38 +2209,16 @@ SYSCTL_PROC(_hw, OID_AUTO, native_ane_status,
     NULL, 0, aneStatusRead, "A",
     "Native virtual Apple Neural Engine status and counters");
 
-SYSCTL_PROC(_hw, OID_AUTO, baldur_ane_enable,
-    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, aneEnableCtl, "I",
-    "Enable Baldur virtual Apple Neural Engine (AppleVirtIONeuralEngineDevice)");
-
-SYSCTL_PROC(_hw, OID_AUTO, baldur_ane_timeout_ms,
-    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, aneTimeoutCtl, "I",
-    "Baldur virtual ANE request timeout in milliseconds (50..60000)");
-
-SYSCTL_UINT(_hw, OID_AUTO, baldur_ane_scratch_pool, CTLFLAG_RW | CTLFLAG_LOCKED,
-    &gPoolEnabled, 0, "Remap cleared private ANE scratch after native release");
-SYSCTL_UINT(_hw, OID_AUTO, baldur_ane_scratch_depth, CTLFLAG_RW | CTLFLAG_LOCKED,
-    &gScratchDepth, 0, "Maximum ANE scratch allocations while waiting (0..4)");
-
-SYSCTL_PROC(_hw, OID_AUTO, baldur_ane_status,
-    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    NULL, 0, aneStatusRead, "A",
-    "Baldur virtual Apple Neural Engine status and counters");
-
 extern "C" void
-baldur_ane_start(void)
+native_ane_start(void)
 {
     unsigned enabled = 0U;
-    if (!PE_parse_boot_argn("native-ane", &enabled, sizeof(enabled))) {
-        (void)PE_parse_boot_argn("baldur-ane", &enabled, sizeof(enabled));
-    }
+    (void)PE_parse_boot_argn("native-ane", &enabled, sizeof(enabled));
     __atomic_store_n(&gBootstrapReady, 1U, __ATOMIC_RELEASE);
     if (enabled == 1U) {
         const int rc = setAneEnabled(1);
         if (rc != 0) {
-            printf("BALDUR ANE: publish failed %d\n", rc);
+            printf("NativeANE: publish failed %d\n", rc);
         }
     }
 }

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Adapted from Baldur for Xiaomi Pad 6S Pro (sheng, SM8550)
+ * Qualcomm Hexagon CDSP FastRPC & SMMU layer (UniXNU generic)
  * Dynamic Apps-SMMU Stage-1 4 KiB IOVA allocator & page-table manager for
  * Hexagon CDSP compute-cb buffers in [0x60080000, 0xE0000000).
  */
@@ -20,11 +20,11 @@ cdsp_mmu_leaf(uint64_t pa)
 static uint32_t
 l3_slot_for_iova(uint32_t iova)
 {
-	return (iova - BALDUR_CDSP_DYN_IOVA_BASE) / BALDUR_CDSP_MMU_L3_SPAN;
+	return (iova - QCOM_CDSP_DYN_IOVA_BASE) / QCOM_CDSP_MMU_L3_SPAN;
 }
 
 static uint64_t *
-ensure_l2_for_iova(struct baldur_cdsp_mmu *mmu, uint32_t iova)
+ensure_l2_for_iova(struct qcom_cdsp_mmu *mmu, uint32_t iova)
 {
 	const uint32_t l1_idx = iova >> 30;
 	if (l1_idx == 1U) {
@@ -33,7 +33,7 @@ ensure_l2_for_iova(struct baldur_cdsp_mmu *mmu, uint32_t iova)
 	if (l1_idx < 2U || l1_idx > 3U) {
 		return NULL;
 	}
-	struct baldur_cdsp_mmu_pt_page *l2e = &mmu->l2_extra[l1_idx - 2U];
+	struct qcom_cdsp_mmu_pt_page *l2e = &mmu->l2_extra[l1_idx - 2U];
 	if (!l2e->va) {
 		uint64_t *va = NULL;
 		uint64_t pa = 0ULL;
@@ -43,9 +43,9 @@ ensure_l2_for_iova(struct baldur_cdsp_mmu *mmu, uint32_t iova)
 		    !va || !pa || (pa & 0xFFFULL) != 0ULL) {
 			return NULL;
 		}
-		memset(va, 0, BALDUR_CDSP_MMU_PAGE_SIZE);
+		memset(va, 0, QCOM_CDSP_MMU_PAGE_SIZE);
 		if (mmu->ops.clean_cache) {
-			mmu->ops.clean_cache(mmu->ops.ctx, va, BALDUR_CDSP_MMU_PAGE_SIZE);
+			mmu->ops.clean_cache(mmu->ops.ctx, va, QCOM_CDSP_MMU_PAGE_SIZE);
 		}
 		l2e->va = va;
 		l2e->pa = pa;
@@ -59,12 +59,12 @@ ensure_l2_for_iova(struct baldur_cdsp_mmu *mmu, uint32_t iova)
 	return l2e->va;
 }
 
-static struct baldur_cdsp_mmu_pt_page *
-ensure_l3_for_iova(struct baldur_cdsp_mmu *mmu, uint32_t iova)
+static struct qcom_cdsp_mmu_pt_page *
+ensure_l3_for_iova(struct qcom_cdsp_mmu *mmu, uint32_t iova)
 {
 	const uint32_t slot = l3_slot_for_iova(iova);
-	if (slot >= BALDUR_CDSP_MMU_MAX_L3) return NULL;
-	struct baldur_cdsp_mmu_pt_page *l3 = &mmu->l3[slot];
+	if (slot >= QCOM_CDSP_MMU_MAX_L3) return NULL;
+	struct qcom_cdsp_mmu_pt_page *l3 = &mmu->l3[slot];
 	if (l3->va) return l3;
 
 	uint64_t *l2 = ensure_l2_for_iova(mmu, iova);
@@ -78,9 +78,9 @@ ensure_l3_for_iova(struct baldur_cdsp_mmu *mmu, uint32_t iova)
 	    !va || !pa || (pa & 0xFFFULL) != 0ULL) {
 		return NULL;
 	}
-	memset(va, 0, BALDUR_CDSP_MMU_PAGE_SIZE);
+	memset(va, 0, QCOM_CDSP_MMU_PAGE_SIZE);
 	if (mmu->ops.clean_cache) {
-		mmu->ops.clean_cache(mmu->ops.ctx, va, BALDUR_CDSP_MMU_PAGE_SIZE);
+		mmu->ops.clean_cache(mmu->ops.ctx, va, QCOM_CDSP_MMU_PAGE_SIZE);
 	}
 	l3->va = va;
 	l3->pa = pa;
@@ -100,43 +100,43 @@ ensure_l3_for_iova(struct baldur_cdsp_mmu *mmu, uint32_t iova)
 }
 
 static bool
-range_overlaps_any(const struct baldur_cdsp_mmu *mmu, uint32_t start, uint32_t total_with_guard)
+range_overlaps_any(const struct qcom_cdsp_mmu *mmu, uint32_t start, uint32_t total_with_guard)
 {
 	const uint32_t end = start + total_with_guard;
-	if (end < start || start < BALDUR_CDSP_DYN_IOVA_BASE || end > BALDUR_CDSP_DYN_IOVA_END) {
+	if (end < start || start < QCOM_CDSP_DYN_IOVA_BASE || end > QCOM_CDSP_DYN_IOVA_END) {
 		return true;
 	}
-	for (uint32_t i = 0U; i < BALDUR_CDSP_MMU_MAX_MAPS; ++i) {
+	for (uint32_t i = 0U; i < QCOM_CDSP_MMU_MAX_MAPS; ++i) {
 		if (!mmu->maps[i].used) continue;
 		const uint32_t a = mmu->maps[i].iova;
-		const uint32_t b = a + mmu->maps[i].size + BALDUR_CDSP_MMU_PAGE_SIZE;
+		const uint32_t b = a + mmu->maps[i].size + QCOM_CDSP_MMU_PAGE_SIZE;
 		if (start < b && a < end) return true;
 	}
 	return false;
 }
 
 static uint32_t
-find_free_iova(const struct baldur_cdsp_mmu *mmu, uint32_t size)
+find_free_iova(const struct qcom_cdsp_mmu *mmu, uint32_t size)
 {
-	const uint32_t need = size + BALDUR_CDSP_MMU_PAGE_SIZE;
-	if (need < size || need > BALDUR_CDSP_DYN_IOVA_END - BALDUR_CDSP_DYN_IOVA_BASE) {
+	const uint32_t need = size + QCOM_CDSP_MMU_PAGE_SIZE;
+	if (need < size || need > QCOM_CDSP_DYN_IOVA_END - QCOM_CDSP_DYN_IOVA_BASE) {
 		return 0U;
 	}
 	/* Align >=1 MiB allocations (such as UserPD initmem) to 1 MiB for QuRT 1 MiB TLBs. */
 	const uint32_t align_mask = (size >= 0x100000U) ? 0xFFFFFU : 0xFFFU;
 	uint32_t best = 0U;
-	const uint32_t start0 = (BALDUR_CDSP_DYN_IOVA_BASE + align_mask) & ~align_mask;
-	if (start0 >= BALDUR_CDSP_DYN_IOVA_BASE &&
-	    start0 <= BALDUR_CDSP_DYN_IOVA_END - need &&
+	const uint32_t start0 = (QCOM_CDSP_DYN_IOVA_BASE + align_mask) & ~align_mask;
+	if (start0 >= QCOM_CDSP_DYN_IOVA_BASE &&
+	    start0 <= QCOM_CDSP_DYN_IOVA_END - need &&
 	    !range_overlaps_any(mmu, start0, need)) {
 		best = start0;
 	}
-	for (uint32_t i = 0U; i < BALDUR_CDSP_MMU_MAX_MAPS; ++i) {
+	for (uint32_t i = 0U; i < QCOM_CDSP_MMU_MAX_MAPS; ++i) {
 		if (!mmu->maps[i].used) continue;
-		const uint32_t raw = mmu->maps[i].iova + mmu->maps[i].size + BALDUR_CDSP_MMU_PAGE_SIZE;
+		const uint32_t raw = mmu->maps[i].iova + mmu->maps[i].size + QCOM_CDSP_MMU_PAGE_SIZE;
 		const uint32_t cand = (raw + align_mask) & ~align_mask;
-		if (cand < raw || cand < BALDUR_CDSP_DYN_IOVA_BASE ||
-		    cand > BALDUR_CDSP_DYN_IOVA_END - need) continue;
+		if (cand < raw || cand < QCOM_CDSP_DYN_IOVA_BASE ||
+		    cand > QCOM_CDSP_DYN_IOVA_END - need) continue;
 		if ((best == 0U || cand < best) && !range_overlaps_any(mmu, cand, need)) {
 			best = cand;
 		}
@@ -145,8 +145,8 @@ find_free_iova(const struct baldur_cdsp_mmu *mmu, uint32_t size)
 }
 
 bool
-baldur_cdsp_mmu_init(struct baldur_cdsp_mmu *mmu,
-                     const struct baldur_cdsp_mmu_ops *ops,
+qcom_cdsp_mmu_init(struct qcom_cdsp_mmu *mmu,
+                     const struct qcom_cdsp_mmu_ops *ops,
                      uint64_t *l1_va,
                      uint64_t *l2_static_va)
 {
@@ -161,34 +161,34 @@ baldur_cdsp_mmu_init(struct baldur_cdsp_mmu *mmu,
 }
 
 static uint32_t
-map_pages(struct baldur_cdsp_mmu *mmu, const uint64_t *phys_pages,
+map_pages(struct qcom_cdsp_mmu *mmu, const uint64_t *phys_pages,
           uint32_t page_count, bool input_only)
 {
 	if (!mmu || mmu->sync_failed || !phys_pages || !page_count) return 0U;
-	if (page_count > (BALDUR_CDSP_DYN_IOVA_END - BALDUR_CDSP_DYN_IOVA_BASE) / BALDUR_CDSP_MMU_PAGE_SIZE - 1U) {
+	if (page_count > (QCOM_CDSP_DYN_IOVA_END - QCOM_CDSP_DYN_IOVA_BASE) / QCOM_CDSP_MMU_PAGE_SIZE - 1U) {
 		return 0U;
 	}
 	for (uint32_t p = 0U; p < page_count; ++p) {
 		if (phys_pages[p] == 0ULL || (phys_pages[p] & 0xFFFULL) != 0ULL) return 0U;
 	}
 
-	uint32_t map_slot = BALDUR_CDSP_MMU_MAX_MAPS;
-	for (uint32_t i = 0U; i < BALDUR_CDSP_MMU_MAX_MAPS; ++i) {
+	uint32_t map_slot = QCOM_CDSP_MMU_MAX_MAPS;
+	for (uint32_t i = 0U; i < QCOM_CDSP_MMU_MAX_MAPS; ++i) {
 		if (!mmu->maps[i].used) {
 			map_slot = i;
 			break;
 		}
 	}
-	if (map_slot >= BALDUR_CDSP_MMU_MAX_MAPS) return 0U;
+	if (map_slot >= QCOM_CDSP_MMU_MAX_MAPS) return 0U;
 
-	const uint32_t size = page_count * BALDUR_CDSP_MMU_PAGE_SIZE;
+	const uint32_t size = page_count * QCOM_CDSP_MMU_PAGE_SIZE;
 	const uint32_t base = find_free_iova(mmu, size);
 	if (base == 0U) return 0U;
 
 	uint32_t mapped = 0U;
 	for (; mapped < page_count; ++mapped) {
-		const uint32_t va = base + mapped * BALDUR_CDSP_MMU_PAGE_SIZE;
-		struct baldur_cdsp_mmu_pt_page *l3 = ensure_l3_for_iova(mmu, va);
+		const uint32_t va = base + mapped * QCOM_CDSP_MMU_PAGE_SIZE;
+		struct qcom_cdsp_mmu_pt_page *l3 = ensure_l3_for_iova(mmu, va);
 		if (!l3) break;
 		const uint32_t idx = (va >> 12) & 0x1FFU;
 		/* AP=11, PXN and UXN for imported input pages. The shell mapping
@@ -201,9 +201,9 @@ map_pages(struct baldur_cdsp_mmu *mmu, const uint64_t *phys_pages,
 	if (mapped != page_count) {
 rollback:
 		for (uint32_t k = 0U; k < mapped; ++k) {
-			const uint32_t va = base + k * BALDUR_CDSP_MMU_PAGE_SIZE;
+			const uint32_t va = base + k * QCOM_CDSP_MMU_PAGE_SIZE;
 			const uint32_t slot = l3_slot_for_iova(va);
-			struct baldur_cdsp_mmu_pt_page *l3 = &mmu->l3[slot];
+			struct qcom_cdsp_mmu_pt_page *l3 = &mmu->l3[slot];
 			if (l3->va) {
 				l3->va[(va >> 12) & 0x1FFU] = 0ULL;
 				if (l3->live_entries > 0U) l3->live_entries--;
@@ -211,10 +211,10 @@ rollback:
 		}
 		if (mapped > 0U && mmu->ops.clean_cache) {
 			const uint32_t first_slot = l3_slot_for_iova(base);
-			const uint32_t last_slot = l3_slot_for_iova(base + (mapped - 1U) * BALDUR_CDSP_MMU_PAGE_SIZE);
-			for (uint32_t s = first_slot; s <= last_slot && s < BALDUR_CDSP_MMU_MAX_L3; ++s) {
+			const uint32_t last_slot = l3_slot_for_iova(base + (mapped - 1U) * QCOM_CDSP_MMU_PAGE_SIZE);
+			for (uint32_t s = first_slot; s <= last_slot && s < QCOM_CDSP_MMU_MAX_L3; ++s) {
 				if (mmu->l3[s].va) {
-					mmu->ops.clean_cache(mmu->ops.ctx, mmu->l3[s].va, BALDUR_CDSP_MMU_PAGE_SIZE);
+					mmu->ops.clean_cache(mmu->ops.ctx, mmu->l3[s].va, QCOM_CDSP_MMU_PAGE_SIZE);
 				}
 			}
 		}
@@ -224,10 +224,10 @@ rollback:
 
 	if (mmu->ops.clean_cache) {
 		const uint32_t first_slot = l3_slot_for_iova(base);
-		const uint32_t last_slot = l3_slot_for_iova(base + size - BALDUR_CDSP_MMU_PAGE_SIZE);
-		for (uint32_t s = first_slot; s <= last_slot && s < BALDUR_CDSP_MMU_MAX_L3; ++s) {
+		const uint32_t last_slot = l3_slot_for_iova(base + size - QCOM_CDSP_MMU_PAGE_SIZE);
+		for (uint32_t s = first_slot; s <= last_slot && s < QCOM_CDSP_MMU_MAX_L3; ++s) {
 			if (mmu->l3[s].va) {
-				mmu->ops.clean_cache(mmu->ops.ctx, mmu->l3[s].va, BALDUR_CDSP_MMU_PAGE_SIZE);
+				mmu->ops.clean_cache(mmu->ops.ctx, mmu->l3[s].va, QCOM_CDSP_MMU_PAGE_SIZE);
 			}
 		}
 	}
@@ -242,59 +242,59 @@ rollback:
 }
 
 uint32_t
-baldur_cdsp_mmu_map_pages(struct baldur_cdsp_mmu *mmu, const uint64_t *pages, uint32_t n)
+qcom_cdsp_mmu_map_pages(struct qcom_cdsp_mmu *mmu, const uint64_t *pages, uint32_t n)
 {
 	return map_pages(mmu, pages, n, false);
 }
 
 uint32_t
-baldur_cdsp_mmu_map_input(struct baldur_cdsp_mmu *mmu, const uint64_t *pages, uint32_t n)
+qcom_cdsp_mmu_map_input(struct qcom_cdsp_mmu *mmu, const uint64_t *pages, uint32_t n)
 {
 	return map_pages(mmu, pages, n, true);
 }
 
 bool
-baldur_cdsp_mmu_unmap(struct baldur_cdsp_mmu *mmu, uint32_t iova)
+qcom_cdsp_mmu_unmap(struct qcom_cdsp_mmu *mmu, uint32_t iova)
 {
-	if (!mmu || mmu->sync_failed || iova < BALDUR_CDSP_DYN_IOVA_BASE || (iova & 0xFFFU) != 0U) {
+	if (!mmu || mmu->sync_failed || iova < QCOM_CDSP_DYN_IOVA_BASE || (iova & 0xFFFU) != 0U) {
 		return false;
 	}
-	uint32_t slot_idx = BALDUR_CDSP_MMU_MAX_MAPS;
-	for (uint32_t i = 0U; i < BALDUR_CDSP_MMU_MAX_MAPS; ++i) {
+	uint32_t slot_idx = QCOM_CDSP_MMU_MAX_MAPS;
+	for (uint32_t i = 0U; i < QCOM_CDSP_MMU_MAX_MAPS; ++i) {
 		if (mmu->maps[i].used && mmu->maps[i].iova == iova) {
 			slot_idx = i;
 			break;
 		}
 	}
-	if (slot_idx >= BALDUR_CDSP_MMU_MAX_MAPS) return false;
+	if (slot_idx >= QCOM_CDSP_MMU_MAX_MAPS) return false;
 
 	const uint32_t size = mmu->maps[slot_idx].size;
-	const uint32_t pages = size / BALDUR_CDSP_MMU_PAGE_SIZE;
+	const uint32_t pages = size / QCOM_CDSP_MMU_PAGE_SIZE;
 	const uint32_t first_l3 = l3_slot_for_iova(iova);
-	const uint32_t last_l3 = l3_slot_for_iova(iova + size - BALDUR_CDSP_MMU_PAGE_SIZE);
+	const uint32_t last_l3 = l3_slot_for_iova(iova + size - QCOM_CDSP_MMU_PAGE_SIZE);
 
 	for (uint32_t p = 0U; p < pages; ++p) {
-		const uint32_t va = iova + p * BALDUR_CDSP_MMU_PAGE_SIZE;
+		const uint32_t va = iova + p * QCOM_CDSP_MMU_PAGE_SIZE;
 		const uint32_t s = l3_slot_for_iova(va);
-		if (s < BALDUR_CDSP_MMU_MAX_L3 && mmu->l3[s].va) {
+		if (s < QCOM_CDSP_MMU_MAX_L3 && mmu->l3[s].va) {
 			mmu->l3[s].va[(va >> 12) & 0x1FFU] = 0ULL;
 			if (mmu->l3[s].live_entries > 0U) mmu->l3[s].live_entries--;
 		}
 	}
 
 	if (mmu->ops.clean_cache) {
-		for (uint32_t s = first_l3; s <= last_l3 && s < BALDUR_CDSP_MMU_MAX_L3; ++s) {
+		for (uint32_t s = first_l3; s <= last_l3 && s < QCOM_CDSP_MMU_MAX_L3; ++s) {
 			if (mmu->l3[s].va) {
-				mmu->ops.clean_cache(mmu->ops.ctx, mmu->l3[s].va, BALDUR_CDSP_MMU_PAGE_SIZE);
+				mmu->ops.clean_cache(mmu->ops.ctx, mmu->l3[s].va, QCOM_CDSP_MMU_PAGE_SIZE);
 			}
 		}
 	}
 
 	/* Unlink empty dynamic L3 tables (disjoint from static arena [0x60000000, 0x60200000)). */
 	bool unlinked = false;
-	for (uint32_t s = first_l3; s <= last_l3 && s < BALDUR_CDSP_MMU_MAX_L3; ++s) {
+	for (uint32_t s = first_l3; s <= last_l3 && s < QCOM_CDSP_MMU_MAX_L3; ++s) {
 		if (!mmu->l3[s].va || mmu->l3[s].live_entries != 0U) continue;
-		const uint32_t s_iova = BALDUR_CDSP_DYN_IOVA_BASE + s * BALDUR_CDSP_MMU_L3_SPAN;
+		const uint32_t s_iova = QCOM_CDSP_DYN_IOVA_BASE + s * QCOM_CDSP_MMU_L3_SPAN;
 		const uint32_t l1_idx = s_iova >> 30;
 		const uint32_t l2_idx = (s_iova >> 21) & 0x1FFU;
 		uint64_t *l2 = (l1_idx == 1U) ? mmu->l2_static_va :
@@ -320,7 +320,7 @@ baldur_cdsp_mmu_unmap(struct baldur_cdsp_mmu *mmu, uint32_t iova)
 
 	if (!synced) { mmu->sync_failed = true; return false; }
 	if (unlinked) {
-		for (uint32_t s = first_l3; s <= last_l3 && s < BALDUR_CDSP_MMU_MAX_L3; ++s) {
+		for (uint32_t s = first_l3; s <= last_l3 && s < QCOM_CDSP_MMU_MAX_L3; ++s) {
 			if (!mmu->l3[s].va || mmu->l3[s].live_entries != 0U) continue;
 			if (mmu->ops.free_pt_page && mmu->l3[s].handle) {
 				mmu->ops.free_pt_page(mmu->ops.ctx, mmu->l3[s].handle);
@@ -338,15 +338,15 @@ baldur_cdsp_mmu_unmap(struct baldur_cdsp_mmu *mmu, uint32_t iova)
 }
 
 void
-baldur_cdsp_mmu_teardown(struct baldur_cdsp_mmu *mmu)
+qcom_cdsp_mmu_teardown(struct qcom_cdsp_mmu *mmu)
 {
 	if (!mmu || mmu->sync_failed) return;
-	for (uint32_t i = 0U; i < BALDUR_CDSP_MMU_MAX_MAPS; ++i) {
+	for (uint32_t i = 0U; i < QCOM_CDSP_MMU_MAX_MAPS; ++i) {
 		if (mmu->maps[i].used) {
-			if (!baldur_cdsp_mmu_unmap(mmu, mmu->maps[i].iova)) return;
+			if (!qcom_cdsp_mmu_unmap(mmu, mmu->maps[i].iova)) return;
 		}
 	}
-	for (uint32_t s = 0U; s < BALDUR_CDSP_MMU_MAX_L3; ++s) {
+	for (uint32_t s = 0U; s < QCOM_CDSP_MMU_MAX_L3; ++s) {
 		if (mmu->l3[s].va && mmu->ops.free_pt_page && mmu->l3[s].handle) {
 			mmu->ops.free_pt_page(mmu->ops.ctx, mmu->l3[s].handle);
 		}

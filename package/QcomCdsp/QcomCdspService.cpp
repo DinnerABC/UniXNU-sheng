@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Adapted from Baldur for Xiaomi Pad 6S Pro (sheng, SM8550)
- * IOKit Service ("BaldurCdsp") & UserClient ("BaldurCdspUserClient") exposing
+ * Qualcomm Hexagon CDSP FastRPC & SMMU layer (UniXNU generic)
+ * IOKit Service ("QcomCdsp") & UserClient ("QcomCdspUserClient") exposing
  * zero-copy Hexagon HTP v73 FastRPC sessions to macOS userspace (libcdsprpc.dylib).
  */
 #include <mach/kmod.h>
@@ -17,24 +17,24 @@
 #include "../NativeANE/kernel/Platform.h"
 
 extern kmod_info_t g_kernel_kmod_info;
-extern "C" void baldur_cdsp_meta_init(void)
+extern "C" void qcom_cdsp_meta_init(void)
     __asm__("__GLOBAL__sub_I_QcomCdspService.cpp");
 
-class BaldurCdsp : public IOService {
-	OSDeclareDefaultStructors(BaldurCdsp)
+class QcomCdsp : public IOService {
+	OSDeclareDefaultStructors(QcomCdsp)
 public:
 	bool configureCdsp() {
-		setName("BaldurCdsp");
-		return setProperty("IOClass", "BaldurCdsp") &&
-		       setProperty("IOUserClientClass", "BaldurCdspUserClient") &&
-		       setProperty("BaldurCdspAbiVersion", static_cast<uint64_t>(BALDUR_CDSP_ABI_VERSION), 32U) &&
-		       setProperty("BaldurCdspArch", "Hexagon-HTP-v73");
+		setName("QcomCdsp");
+		return setProperty("IOClass", "QcomCdsp") &&
+		       setProperty("IOUserClientClass", "QcomCdspUserClient") &&
+		       setProperty("QcomCdspAbiVersion", static_cast<uint64_t>(QCOM_CDSP_ABI_VERSION), 32U) &&
+		       setProperty("QcomCdspArch", "Hexagon-HTP-v73");
 	}
 };
-OSDefineMetaClassAndStructors(BaldurCdsp, IOService)
+OSDefineMetaClassAndStructors(QcomCdsp, IOService)
 
-class BaldurCdspUserClient : public IOUserClient {
-	OSDeclareDefaultStructors(BaldurCdspUserClient)
+class QcomCdspUserClient : public IOUserClient {
+	OSDeclareDefaultStructors(QcomCdspUserClient)
 	IOLock *gate_ = nullptr;
 	void *sess_ = nullptr;
 	bool aneBound_ = false;
@@ -50,7 +50,7 @@ class BaldurCdspUserClient : public IOUserClient {
 		aneBound_ = false;
 		IOLockUnlock(gate_);
 		if (wasBound) (void)naSetTransport({nullptr, 0ULL});
-		if (session) baldur_cdsp_session_close(session);
+		if (session) qcom_cdsp_session_close(session);
 	}
 public:
 	bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties) override {
@@ -62,10 +62,10 @@ public:
 	}
 
 	bool start(IOService *provider) override {
-		if (!OSDynamicCast(BaldurCdsp, provider) || !IOUserClient::start(provider)) {
+		if (!OSDynamicCast(QcomCdsp, provider) || !IOUserClient::start(provider)) {
 			return false;
 		}
-		sess_ = baldur_cdsp_session_open();
+		sess_ = qcom_cdsp_session_open();
 		return sess_ != nullptr;
 	}
 
@@ -88,7 +88,7 @@ public:
 		}
 		IOLockLock(gate_);
 		auto *desc = static_cast<IOBufferMemoryDescriptor *>(
-		    baldur_cdsp_session_lookup_dma_desc(sess_, type));
+		    qcom_cdsp_session_lookup_dma_desc(sess_, type));
 		IOLockUnlock(gate_);
 		if (!desc) {
 			return kIOReturnNotFound;
@@ -111,108 +111,108 @@ private:
 		if (!sess_ || !args) return kIOReturnBadArgument;
 
 		switch (selector) {
-		case BALDUR_CDSP_SEL_GET_STATUS: {
+		case QCOM_CDSP_SEL_GET_STATUS: {
 			if (!args->structureOutput ||
-			    args->structureOutputSize < sizeof(struct baldur_cdsp_status_out)) {
+			    args->structureOutputSize < sizeof(struct qcom_cdsp_status_out)) {
 				return kIOReturnBadArgument;
 			}
-			auto *out = static_cast<struct baldur_cdsp_status_out *>(args->structureOutput);
-			const int rc = baldur_cdsp_get_status(out);
+			auto *out = static_cast<struct qcom_cdsp_status_out *>(args->structureOutput);
+			const int rc = qcom_cdsp_get_status(out);
 			args->structureOutputSize = sizeof(*out);
 			return rc == 0 ? kIOReturnSuccess : kIOReturnError;
 		}
-		case BALDUR_CDSP_SEL_INIT_ATTACH:
-		case BALDUR_CDSP_SEL_INIT_CREATE: {
-			if (!args->structureInput || args->structureInputSize != sizeof(struct baldur_cdsp_attach_req) ||
-			    !args->structureOutput || args->structureOutputSize < sizeof(struct baldur_cdsp_attach_out)) {
+		case QCOM_CDSP_SEL_INIT_ATTACH:
+		case QCOM_CDSP_SEL_INIT_CREATE: {
+			if (!args->structureInput || args->structureInputSize != sizeof(struct qcom_cdsp_attach_req) ||
+			    !args->structureOutput || args->structureOutputSize < sizeof(struct qcom_cdsp_attach_out)) {
 				return kIOReturnBadArgument;
 			}
-			const auto *req = static_cast<const struct baldur_cdsp_attach_req *>(args->structureInput);
-			auto *out = static_cast<struct baldur_cdsp_attach_out *>(args->structureOutput);
-			const int rc = (selector == BALDUR_CDSP_SEL_INIT_ATTACH)
-			    ? baldur_cdsp_session_attach(sess_, req, out)
-			    : baldur_cdsp_session_create_pd(sess_, req, out);
+			const auto *req = static_cast<const struct qcom_cdsp_attach_req *>(args->structureInput);
+			auto *out = static_cast<struct qcom_cdsp_attach_out *>(args->structureOutput);
+			const int rc = (selector == QCOM_CDSP_SEL_INIT_ATTACH)
+			    ? qcom_cdsp_session_attach(sess_, req, out)
+			    : qcom_cdsp_session_create_pd(sess_, req, out);
 			args->structureOutputSize = sizeof(*out);
 			return rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
 		}
-		case BALDUR_CDSP_SEL_ALLOC_DMA: {
-			if (!args->structureInput || args->structureInputSize != sizeof(struct baldur_cdsp_alloc_dma_req) ||
-			    !args->structureOutput || args->structureOutputSize < sizeof(struct baldur_cdsp_alloc_dma_out)) {
+		case QCOM_CDSP_SEL_ALLOC_DMA: {
+			if (!args->structureInput || args->structureInputSize != sizeof(struct qcom_cdsp_alloc_dma_req) ||
+			    !args->structureOutput || args->structureOutputSize < sizeof(struct qcom_cdsp_alloc_dma_out)) {
 				return kIOReturnBadArgument;
 			}
-			const auto *req = static_cast<const struct baldur_cdsp_alloc_dma_req *>(args->structureInput);
-			auto *out = static_cast<struct baldur_cdsp_alloc_dma_out *>(args->structureOutput);
-			const int rc = baldur_cdsp_session_alloc_dma(sess_, req->size, out);
+			const auto *req = static_cast<const struct qcom_cdsp_alloc_dma_req *>(args->structureInput);
+			auto *out = static_cast<struct qcom_cdsp_alloc_dma_out *>(args->structureOutput);
+			const int rc = qcom_cdsp_session_alloc_dma(sess_, req->size, out);
 			args->structureOutputSize = sizeof(*out);
 			return rc == 0 ? kIOReturnSuccess : kIOReturnNoMemory;
 		}
-		case BALDUR_CDSP_SEL_IMPORT_INPUT: {
-			if (!args->structureInput || args->structureInputSize != sizeof(struct baldur_cdsp_import_input_req) ||
-			    !args->structureOutput || args->structureOutputSize < sizeof(struct baldur_cdsp_alloc_dma_out)) {
+		case QCOM_CDSP_SEL_IMPORT_INPUT: {
+			if (!args->structureInput || args->structureInputSize != sizeof(struct qcom_cdsp_import_input_req) ||
+			    !args->structureOutput || args->structureOutputSize < sizeof(struct qcom_cdsp_alloc_dma_out)) {
 				return kIOReturnBadArgument;
 			}
-			auto *req = static_cast<const struct baldur_cdsp_import_input_req *>(args->structureInput);
-			auto *out = static_cast<struct baldur_cdsp_alloc_dma_out *>(args->structureOutput);
-			const int rc = baldur_cdsp_session_import_input(sess_, req->address, req->size, out);
+			auto *req = static_cast<const struct qcom_cdsp_import_input_req *>(args->structureInput);
+			auto *out = static_cast<struct qcom_cdsp_alloc_dma_out *>(args->structureOutput);
+			const int rc = qcom_cdsp_session_import_input(sess_, req->address, req->size, out);
 			args->structureOutputSize = sizeof(*out);
 			return rc == 0 ? kIOReturnSuccess : kIOReturnNoMemory;
 		}
-		case BALDUR_CDSP_SEL_FREE_DMA: {
-			if (!args->structureInput || args->structureInputSize != sizeof(struct baldur_cdsp_free_dma_req)) {
+		case QCOM_CDSP_SEL_FREE_DMA: {
+			if (!args->structureInput || args->structureInputSize != sizeof(struct qcom_cdsp_free_dma_req)) {
 				return kIOReturnBadArgument;
 			}
-			const auto *req = static_cast<const struct baldur_cdsp_free_dma_req *>(args->structureInput);
-			const int rc = baldur_cdsp_session_free_dma(sess_, req->handle);
+			const auto *req = static_cast<const struct qcom_cdsp_free_dma_req *>(args->structureInput);
+			const int rc = qcom_cdsp_session_free_dma(sess_, req->handle);
 			return rc == 0 ? kIOReturnSuccess : kIOReturnNotFound;
 		}
-		case BALDUR_CDSP_SEL_DIRECT_PLAN:
-		case BALDUR_CDSP_SEL_INVOKE: {
-			if (!args->structureInput || args->structureInputSize != sizeof(struct baldur_cdsp_invoke_req) ||
-			    !args->structureOutput || args->structureOutputSize < sizeof(struct baldur_cdsp_invoke_out)) {
+		case QCOM_CDSP_SEL_DIRECT_PLAN:
+		case QCOM_CDSP_SEL_INVOKE: {
+			if (!args->structureInput || args->structureInputSize != sizeof(struct qcom_cdsp_invoke_req) ||
+			    !args->structureOutput || args->structureOutputSize < sizeof(struct qcom_cdsp_invoke_out)) {
 				return kIOReturnBadArgument;
 			}
-			const auto *req = static_cast<const struct baldur_cdsp_invoke_req *>(args->structureInput);
-			auto *out = static_cast<struct baldur_cdsp_invoke_out *>(args->structureOutput);
-			const int rc = selector == BALDUR_CDSP_SEL_DIRECT_PLAN ?
-                baldur_cdsp_session_direct(sess_, req, out) :
-                baldur_cdsp_session_invoke(sess_, req, out);
+			const auto *req = static_cast<const struct qcom_cdsp_invoke_req *>(args->structureInput);
+			auto *out = static_cast<struct qcom_cdsp_invoke_out *>(args->structureOutput);
+			const int rc = selector == QCOM_CDSP_SEL_DIRECT_PLAN ?
+                qcom_cdsp_session_direct(sess_, req, out) :
+                qcom_cdsp_session_invoke(sess_, req, out);
 			args->structureOutputSize = sizeof(*out);
 			return rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
 		}
-		case BALDUR_CDSP_SEL_GET_DSP_INFO: {
-			if (!args->structureOutput || args->structureOutputSize < sizeof(struct baldur_cdsp_dsp_info_out)) {
+		case QCOM_CDSP_SEL_GET_DSP_INFO: {
+			if (!args->structureOutput || args->structureOutputSize < sizeof(struct qcom_cdsp_dsp_info_out)) {
 				return kIOReturnBadArgument;
 			}
-			auto *out = static_cast<struct baldur_cdsp_dsp_info_out *>(args->structureOutput);
-			const int rc = baldur_cdsp_session_get_dsp_info(sess_, out);
+			auto *out = static_cast<struct qcom_cdsp_dsp_info_out *>(args->structureOutput);
+			const int rc = qcom_cdsp_session_get_dsp_info(sess_, out);
 			args->structureOutputSize = sizeof(*out);
 			return rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
 		}
-		case BALDUR_CDSP_SEL_MEM_MAP:
-		case BALDUR_CDSP_SEL_MEM_UNMAP: {
-			if (!args->structureInput || args->structureInputSize != sizeof(struct baldur_cdsp_mem_map_req) ||
-			    !args->structureOutput || args->structureOutputSize < sizeof(struct baldur_cdsp_mem_map_out)) {
+		case QCOM_CDSP_SEL_MEM_MAP:
+		case QCOM_CDSP_SEL_MEM_UNMAP: {
+			if (!args->structureInput || args->structureInputSize != sizeof(struct qcom_cdsp_mem_map_req) ||
+			    !args->structureOutput || args->structureOutputSize < sizeof(struct qcom_cdsp_mem_map_out)) {
 				return kIOReturnBadArgument;
 			}
-			const auto *req = static_cast<const struct baldur_cdsp_mem_map_req *>(args->structureInput);
-			auto *out = static_cast<struct baldur_cdsp_mem_map_out *>(args->structureOutput);
-			const int rc = baldur_cdsp_session_mem_map(sess_, req,
-			    selector == BALDUR_CDSP_SEL_MEM_UNMAP, out);
+			const auto *req = static_cast<const struct qcom_cdsp_mem_map_req *>(args->structureInput);
+			auto *out = static_cast<struct qcom_cdsp_mem_map_out *>(args->structureOutput);
+			const int rc = qcom_cdsp_session_mem_map(sess_, req,
+			    selector == QCOM_CDSP_SEL_MEM_UNMAP, out);
 			args->structureOutputSize = sizeof(*out);
 			return rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
 		}
-		case BALDUR_CDSP_SEL_LISTENER_START: {
-			if (!args->structureInput || args->structureInputSize != sizeof(struct baldur_cdsp_listener_req) ||
-			    !args->structureOutput || args->structureOutputSize < sizeof(struct baldur_cdsp_listener_out)) {
+		case QCOM_CDSP_SEL_LISTENER_START: {
+			if (!args->structureInput || args->structureInputSize != sizeof(struct qcom_cdsp_listener_req) ||
+			    !args->structureOutput || args->structureOutputSize < sizeof(struct qcom_cdsp_listener_out)) {
 				return kIOReturnBadArgument;
 			}
-			const auto *req = static_cast<const struct baldur_cdsp_listener_req *>(args->structureInput);
-			auto *out = static_cast<struct baldur_cdsp_listener_out *>(args->structureOutput);
-			const int rc = baldur_cdsp_session_listener_start(sess_, req, out);
+			const auto *req = static_cast<const struct qcom_cdsp_listener_req *>(args->structureInput);
+			auto *out = static_cast<struct qcom_cdsp_listener_out *>(args->structureOutput);
+			const int rc = qcom_cdsp_session_listener_start(sess_, req, out);
 			args->structureOutputSize = sizeof(*out);
 			return rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
 		}
-		case BALDUR_CDSP_SEL_BIND_NATIVE_ANE: {
+		case QCOM_CDSP_SEL_BIND_NATIVE_ANE: {
 			if (args->scalarInputCount != 1U) return kIOReturnBadArgument;
 			const uint64_t handle = args->scalarInput[0];
 			if (handle > 0xFFFFFFFFULL) return kIOReturnBadArgument;
@@ -230,10 +230,10 @@ private:
 		}
 	}
 };
-OSDefineMetaClassAndStructors(BaldurCdspUserClient, IOUserClient)
+OSDefineMetaClassAndStructors(QcomCdspUserClient, IOUserClient)
 
 extern "C" bool
-baldur_cdsp_service_publish(void)
+qcom_cdsp_service_publish(void)
 {
 	// Called once by the sole cold-boot self-test thread. Never re-run
 	// static constructors after a failed postModLoad.
@@ -243,13 +243,13 @@ baldur_cdsp_service_publish(void)
 	if (!provider) return false;
 	void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
 	if (!handle) {
-		printf("BALDUR-CDSP: preModLoad failed\n");
+		printf("QCOM-CDSP: preModLoad failed\n");
 		return false;
 	}
-	baldur_cdsp_meta_init();
+	qcom_cdsp_meta_init();
 	const OSReturn rc = OSMetaClass::postModLoad(handle);
 	if (rc != kOSReturnSuccess) {
-		printf("BALDUR-CDSP: postModLoad failed 0x%x\n", (unsigned)rc);
+		printf("QCOM-CDSP: postModLoad failed 0x%x\n", (unsigned)rc);
 		return false;
 	}
 	// IOServiceMatching and IOServiceOpen require both names in the registry.
@@ -257,11 +257,11 @@ baldur_cdsp_service_publish(void)
 		const OSSymbol *name = meta->getClassNameSymbol();
 		return name && OSMetaClass::getMetaClassWithName(name) == meta;
 	};
-	if (!registered(BaldurCdsp::metaClass) || !registered(BaldurCdspUserClient::metaClass)) {
-		printf("BALDUR-CDSP: metaclass lookup failed\n");
+	if (!registered(QcomCdsp::metaClass) || !registered(QcomCdspUserClient::metaClass)) {
+		printf("QCOM-CDSP: metaclass lookup failed\n");
 		return false;
 	}
-	BaldurCdsp *svc = OSTypeAlloc(BaldurCdsp);
+	QcomCdsp *svc = OSTypeAlloc(QcomCdsp);
 	if (!svc || !svc->init() || !svc->configureCdsp() || !svc->attach(provider)) {
 		if (svc) svc->release();
 		return false;

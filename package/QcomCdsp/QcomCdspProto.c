@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Adapted from Baldur for Xiaomi Pad 6S Pro (sheng, SM8550)
+ * Qualcomm Hexagon CDSP FastRPC & SMMU layer (UniXNU generic)
  * Hexagon HTP v73 CDSP FastRPC Wire Engine & Carveout Validator.
  */
 #include "QcomCdspProto.h"
@@ -25,7 +25,7 @@ rd_le64(const uint8_t *p)
 }
 
 void
-baldur_cdsp_wc_zero(volatile void *dst, size_t len)
+qcom_cdsp_wc_zero(volatile void *dst, size_t len)
 {
 	volatile uint8_t *p = (volatile uint8_t *)dst;
 	while (len > 0U && (((uintptr_t)p) & 7U) != 0U) {
@@ -48,7 +48,7 @@ baldur_cdsp_wc_zero(volatile void *dst, size_t len)
 }
 
 void
-baldur_cdsp_wc_copy(volatile void *dst, const void *src, size_t len)
+qcom_cdsp_wc_copy(volatile void *dst, const void *src, size_t len)
 {
 	volatile uint8_t *d = (volatile uint8_t *)dst;
 	const uint8_t *s = (const uint8_t *)src;
@@ -91,7 +91,7 @@ mzero_plain(void *dst, size_t n)
 }
 
 int
-baldur_cdsp_parse_rsp(const uint8_t *raw, size_t len, struct baldur_fastrpc_rsp *out)
+qcom_cdsp_parse_rsp(const uint8_t *raw, size_t len, struct qcom_fastrpc_rsp *out)
 {
 	if (!raw || !out || len < 12U) return -1;
 	mzero_plain(out, sizeof(*out));
@@ -110,43 +110,43 @@ baldur_cdsp_parse_rsp(const uint8_t *raw, size_t len, struct baldur_fastrpc_rsp 
 }
 
 int
-baldur_cdsp_prepare_invoke(uint8_t *arena_va, uint32_t arena_iova, uint32_t arena_size,
+qcom_cdsp_prepare_invoke(uint8_t *arena_va, uint32_t arena_iova, uint32_t arena_size,
                            uint32_t cb_reg, uint32_t pd, int32_t client_id,
                            uint64_t ctx_seq, uint32_t handle, uint32_t sc,
-                           const struct baldur_cdsp_karg *args, uint32_t nbufs,
-                           struct baldur_cdsp_invoke_plan *plan)
+                           const struct qcom_cdsp_karg *args, uint32_t nbufs,
+                           struct qcom_cdsp_invoke_plan *plan)
 {
 	if (!arena_va || !plan || arena_size < 0x10000U || (arena_iova & 0xFFFU) != 0U) {
 		return -1;
 	}
-	const uint32_t nin  = BALDUR_FRPC_SCALARS_INBUFS(sc);
-	const uint32_t nout = BALDUR_FRPC_SCALARS_OUTBUFS(sc);
-	if ((sc & 0xFFU) || nin + nout != nbufs || nbufs > BALDUR_FRPC_MAX_BUFS) {
+	const uint32_t nin  = QCOM_FRPC_SCALARS_INBUFS(sc);
+	const uint32_t nout = QCOM_FRPC_SCALARS_OUTBUFS(sc);
+	if ((sc & 0xFFU) || nin + nout != nbufs || nbufs > QCOM_FRPC_MAX_BUFS) {
 		return -2;
 	}
 	if (nbufs > 0U && !args) {
 		return -2;
 	}
 
-	const uint32_t rpra_bytes  = nbufs * (uint32_t)sizeof(struct baldur_fastrpc_remote_buf);
-	const uint32_t ibuf_bytes  = nbufs * (uint32_t)sizeof(struct baldur_fastrpc_invoke_buf);
-	const uint32_t pages_bytes = nbufs * (uint32_t)sizeof(struct baldur_fastrpc_phy_page);
+	const uint32_t rpra_bytes  = nbufs * (uint32_t)sizeof(struct qcom_fastrpc_remote_buf);
+	const uint32_t ibuf_bytes  = nbufs * (uint32_t)sizeof(struct qcom_fastrpc_invoke_buf);
+	const uint32_t pages_bytes = nbufs * (uint32_t)sizeof(struct qcom_fastrpc_phy_page);
 	const uint32_t meta_bytes  = rpra_bytes + ibuf_bytes + pages_bytes;
-	const uint32_t meta_total  = meta_bytes + BALDUR_FRPC_META_TRAILER;
-	if (meta_total < BALDUR_FRPC_META_TRAILER || meta_total > BALDUR_FRPC_META_PAGE_SZ ||
-	    BALDUR_FRPC_META_PAGE_SZ > BALDUR_FRPC_ARGS_OFF) {
+	const uint32_t meta_total  = meta_bytes + QCOM_FRPC_META_TRAILER;
+	if (meta_total < QCOM_FRPC_META_TRAILER || meta_total > QCOM_FRPC_META_PAGE_SZ ||
+	    QCOM_FRPC_META_PAGE_SZ > QCOM_FRPC_ARGS_OFF) {
 		return -3;
 	}
 
 	mzero_plain(plan, sizeof(*plan));
-	uint8_t *meta = arena_va + BALDUR_FRPC_META_OFF;
-	mzero_plain(meta, BALDUR_FRPC_META_PAGE_SZ);
+	uint8_t *meta = arena_va + QCOM_FRPC_META_OFF;
+	mzero_plain(meta, QCOM_FRPC_META_PAGE_SZ);
 
-	struct baldur_fastrpc_remote_buf *rpra  = (struct baldur_fastrpc_remote_buf *)meta;
-	struct baldur_fastrpc_invoke_buf *ibuf  = (struct baldur_fastrpc_invoke_buf *)(meta + rpra_bytes);
-	struct baldur_fastrpc_phy_page   *pages = (struct baldur_fastrpc_phy_page *)(meta + rpra_bytes + ibuf_bytes);
+	struct qcom_fastrpc_remote_buf *rpra  = (struct qcom_fastrpc_remote_buf *)meta;
+	struct qcom_fastrpc_invoke_buf *ibuf  = (struct qcom_fastrpc_invoke_buf *)(meta + rpra_bytes);
+	struct qcom_fastrpc_phy_page   *pages = (struct qcom_fastrpc_phy_page *)(meta + rpra_bytes + ibuf_bytes);
 
-	uint32_t cursor = BALDUR_FRPC_ARGS_OFF;
+	uint32_t cursor = QCOM_FRPC_ARGS_OFF;
 	for (uint32_t i = 0U; i < nbufs; ++i) {
 		const uint32_t blen = args[i].len;
 		if (args[i].is_dma) {
@@ -161,7 +161,7 @@ baldur_cdsp_prepare_invoke(uint8_t *arena_va, uint32_t arena_iova, uint32_t aren
 			rpra[i].len   = (uint64_t)blen;
 			ibuf[i].num   = 1U;
 			ibuf[i].pgidx = i;
-			pages[i].addr = baldur_cdsp_dsp_addr(cb_reg, args[i].dma_iova);
+			pages[i].addr = qcom_cdsp_dsp_addr(cb_reg, args[i].dma_iova);
 			pages[i].size = (uint64_t)args[i].dma_span;
 			continue;
 		}
@@ -177,7 +177,7 @@ baldur_cdsp_prepare_invoke(uint8_t *arena_va, uint32_t arena_iova, uint32_t aren
 		rpra[i].len   = (uint64_t)blen;
 		ibuf[i].num   = (blen > 0U) ? 1U : 0U;
 		ibuf[i].pgidx = i;
-		pages[i].addr = (blen > 0U) ? baldur_cdsp_dsp_addr(cb_reg, iova) : 0ULL;
+		pages[i].addr = (blen > 0U) ? qcom_cdsp_dsp_addr(cb_reg, iova) : 0ULL;
 		pages[i].size = (blen > 0U) ? (uint64_t)span : 0ULL;
 
 		if (blen > 0U) {
@@ -193,13 +193,13 @@ baldur_cdsp_prepare_invoke(uint8_t *arena_va, uint32_t arena_iova, uint32_t aren
 		cursor += span;
 	}
 
-	const bool info = handle == BALDUR_FRPC_HDL_DSP_UTILS && sc == BALDUR_FRPC_SC_DSP_GET_INFO;
-	plan->msg.pid    = (handle == BALDUR_FRPC_HDL_INIT || info) ? 0 : client_id;
+	const bool info = handle == QCOM_FRPC_HDL_DSP_UTILS && sc == QCOM_FRPC_SC_DSP_GET_INFO;
+	plan->msg.pid    = (handle == QCOM_FRPC_HDL_INIT || info) ? 0 : client_id;
 	plan->msg.tid    = client_id;
-	plan->msg.ctx    = baldur_cdsp_make_ctx(ctx_seq ? ctx_seq : 1ULL, 1U, pd);
+	plan->msg.ctx    = qcom_cdsp_make_ctx(ctx_seq ? ctx_seq : 1ULL, 1U, pd);
 	plan->msg.handle = handle;
 	plan->msg.sc     = sc;
-	plan->msg.addr   = baldur_cdsp_dsp_addr(cb_reg, arena_iova + BALDUR_FRPC_META_OFF);
+	plan->msg.addr   = qcom_cdsp_dsp_addr(cb_reg, arena_iova + QCOM_FRPC_META_OFF);
 	plan->msg.size   = (uint64_t)align4k(meta_total);
 	plan->meta_bytes = align4k(meta_total);
 	plan->arena_used = cursor;
@@ -207,23 +207,23 @@ baldur_cdsp_prepare_invoke(uint8_t *arena_va, uint32_t arena_iova, uint32_t aren
 }
 
 void
-baldur_cdsp_complete_invoke(const uint8_t *arena_va,
-                            const struct baldur_cdsp_invoke_plan *plan,
+qcom_cdsp_complete_invoke(const uint8_t *arena_va,
+                            const struct qcom_cdsp_invoke_plan *plan,
                             uint32_t sc,
-                            struct baldur_cdsp_karg *args, uint32_t nbufs)
+                            struct qcom_cdsp_karg *args, uint32_t nbufs)
 {
 	if (!arena_va || !plan || !args) return;
-	const uint32_t nin = BALDUR_FRPC_SCALARS_INBUFS(sc);
-	for (uint32_t i = nin; i < nbufs && i < BALDUR_FRPC_MAX_BUFS; ++i) {
+	const uint32_t nin = QCOM_FRPC_SCALARS_INBUFS(sc);
+	for (uint32_t i = nin; i < nbufs && i < QCOM_FRPC_MAX_BUFS; ++i) {
 		if (!args[i].is_dma && args[i].len > 0U && args[i].ptr &&
-		    plan->arg_arena_off[i] >= BALDUR_FRPC_ARGS_OFF) {
+		    plan->arg_arena_off[i] >= QCOM_FRPC_ARGS_OFF) {
 			mcpy_plain(args[i].ptr, arena_va + plan->arg_arena_off[i], args[i].len);
 		}
 	}
 }
 
 bool
-baldur_cdsp_carveout_in_bounds(uint64_t addr, uint64_t size,
+qcom_cdsp_carveout_in_bounds(uint64_t addr, uint64_t size,
                                uint64_t region_base, uint64_t region_size)
 {
 	if (size == 0U || region_size == 0U) return false;

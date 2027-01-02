@@ -6,9 +6,9 @@ bool naTransportReady(NaTransport transport){
     auto s=static_cast<CdspSession *>(transport.session);
     auto rt=__atomic_load_n(&gCdsp,__ATOMIC_ACQUIRE);
     if(!rt||!rt->lock||!s||transport.handle<=2||
-       transport.handle==BALDUR_FRPC_HDL_REMOTECTL1)return false;
+       transport.handle==QCOM_FRPC_HDL_REMOTECTL1)return false;
     IOLockLock(rt->lock);
-    bool ok=s->attached && s->pd==BALDUR_CDSP_PD_USER && rt->mmuInited &&
+    bool ok=s->attached && s->pd==QCOM_CDSP_PD_USER && rt->mmuInited &&
         !rt->mmu.sync_failed && !rt->dmaDrains && rt->attrsValid &&
         (rt->dspAttrs[6]&255)==0x73;
     IOLockUnlock(rt->lock);
@@ -18,10 +18,10 @@ static int naQcomRaw(void *opaque,uint32_t sc,const NaPlan *p,const NaDma *dma,u
     auto link=static_cast<NaTransport *>(opaque);
     auto s=static_cast<CdspSession *>(link->session);
     auto rt=__atomic_load_n(&gCdsp,__ATOMIC_ACQUIRE);
-    if(!s||!rt||!s->attached||s->pd!=BALDUR_CDSP_PD_USER||
-       link->handle<=2||link->handle==BALDUR_FRPC_HDL_REMOTECTL1||
-       !rt->attrsValid||(rt->dspAttrs[6]&255)!=0x73||count>=BALDUR_FRPC_MAX_BUFS)return -EINVAL;
-    baldur_cdsp_karg args[BALDUR_FRPC_MAX_BUFS]={};
+    if(!s||!rt||!s->attached||s->pd!=QCOM_CDSP_PD_USER||
+       link->handle<=2||link->handle==QCOM_FRPC_HDL_REMOTECTL1||
+       !rt->attrsValid||(rt->dspAttrs[6]&255)!=0x73||count>=QCOM_FRPC_MAX_BUFS)return -EINVAL;
+    qcom_cdsp_karg args[QCOM_FRPC_MAX_BUFS]={};
     args[0].ptr=const_cast<NaPlan *>(p);
     args[0].len=sizeof(*p);
     for(unsigned i=0;i<count;i++){
@@ -51,8 +51,8 @@ static uint32_t naMapLocked(CdspRuntime *rt,IOMemoryDescriptor *md,uint32_t span
         seen[frame>>3]|=mask;
         frames[i]=pa;
     }
-    return writable?baldur_cdsp_mmu_map_pages(&rt->mmu,frames,span/4096):
-                    baldur_cdsp_mmu_map_input(&rt->mmu,frames,span/4096);
+    return writable?qcom_cdsp_mmu_map_pages(&rt->mmu,frames,span/4096):
+                    qcom_cdsp_mmu_map_input(&rt->mmu,frames,span/4096);
 }
 // acquire returns a retained descriptor for the exact, exclusive surface slice,
 // a read-only cached weight or per-job private scratch. No global ID fallback.
@@ -60,7 +60,7 @@ static int naPin(void *opaque,unsigned index,unsigned port,const NaNode *n,NaMap
     auto provider=static_cast<NaProvider *>(opaque);
     auto s=static_cast<CdspSession *>(provider->transport.session);
     auto rt=__atomic_load_n(&gCdsp,__ATOMIC_ACQUIRE);
-    if(!rt||!s||!s->attached||s->pd!=BALDUR_CDSP_PD_USER)return -ENXIO;
+    if(!rt||!s||!s->attached||s->pd!=QCOM_CDSP_PD_USER)return -ENXIO;
     bool wr=n->op>NA_WEIGHT;
     IODirection dir=wr?kIODirectionInOut:kIODirectionOut;
     unsigned span=(na_bytes(n)+4095U)&~4095U;
@@ -75,7 +75,7 @@ static int naPin(void *opaque,unsigned index,unsigned port,const NaNode *n,NaMap
         IOLockLock(rt->lock);
         for(auto &entry:s->dmas){
             if(entry.used)continue;
-            if(rt->mmu.sync_failed||rt->heldCount>=BALDUR_CDSP_MMU_MAX_MAPS)break;
+            if(rt->mmu.sync_failed||rt->heldCount>=QCOM_CDSP_MMU_MAX_MAPS)break;
             uint32_t addr=naMapLocked(rt,md,span,frames,provider->seen,wr);
             if(rt->mmu.sync_failed){
                 rt->held[rt->heldCount++]=md;
@@ -97,7 +97,7 @@ static int naPin(void *opaque,unsigned index,unsigned port,const NaNode *n,NaMap
 }
 static void naDrop(void *opaque,uint64_t lease){
     auto s=static_cast<NaProvider *>(opaque)->transport.session;
-    (void)baldur_cdsp_session_free_dma(s,static_cast<uint32_t>(lease));
+    (void)qcom_cdsp_session_free_dma(s,static_cast<uint32_t>(lease));
 }
 static int naInvoke(void *opaque,const NaPlan *p,const NaMap *m){
     auto &link=static_cast<NaProvider *>(opaque)->transport;

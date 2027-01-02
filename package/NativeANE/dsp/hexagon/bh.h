@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#pragma once
+
+#include <stdint.h>
+
+typedef uint8_t  B;
+typedef uint32_t U;
+typedef uint64_t L;
+typedef __fp16   H;
+
+/* Finite saturation and round-to-nearest-even. Rounding can carry
+ * into the exponent, including at the subnormal to normal boundary. */
+static inline uint16_t bh_half(float f)
+{
+    U bits;
+    __builtin_memcpy(&bits, &f, sizeof(bits));
+    U sign = (bits >> 16) & 0x8000U;
+    U frac = bits & 0x7fffffU;
+    int e = (int)((bits >> 23) & 255U) - 127;
+    if (e == 128) return (uint16_t)(sign | (frac ? 0x7e00U : 0x7c00U));
+    if (e > 15) return (uint16_t)(sign | 0x7bffU);
+    if (e < -25) return (uint16_t)sign;
+    U shift = 13U, base = (U)(e+15) << 10;
+    if (e < -14) {
+        frac |= 0x800000U;
+        shift = (U)(-1-e);
+        base = 0;
+    }
+    U bias = ((1U << (shift-1)) - 1) + ((frac >> shift) & 1U);
+    U h = base + ((frac+bias) >> shift);
+    return (uint16_t)(sign | (h < 0x7c00U ? h : 0x7bffU));
+}
+
+enum {
+    MM=1, MM32, Q4, Q8, I8,
+    CONV, MAXP, AVGP,
+    LN, RMS, SM,
+    SILU, GELU, RELU,
+    ADD, MUL,
+    ATTN, CAUSAL, LUT4, FUSED_MM, MM12
+};
+
+enum { BH_FEATURE_LUT4 = 1U, BH_FEATURE_FUSED_MM = 2U, BH_FEATURE_SPARSE = 4U,
+       BH_FEATURE_MM12 = 8U, BH_FEATURE_MM32_PANEL = 16U, BH_FEATURE_DENSE = 64U, BH_FEATURE_WIDE = 128U, BH_FEATURE_STREAM = 256U, BH_FEATURE_BLOCK = 512U };
+
+/* Lossless subset of binary16. Scale by eight in the exponent, including
+ * subnormals. Require one free exponent bit and three zero fraction bits.
+ * Each group contains two byte vectors and one shared nibble vector. */
+static inline U bh_scaled(U h)
+{
+    U m = h & 0x7fff;
+    U v = m >= 1024 ? m+3072 : m >= 512 ? 2*m+2048 :
+          m >= 256 ? 4*m+1024 : 8*m;
+    return v | (h & 0x8000);
+}
+
+static inline int bh_pack12(B *out, const uint16_t *w, U n, U k)
+{
+    if (!n || n%4 || !k || k%64) return 0;
+    U invalid=0;
+    for (U row=0; row<n; row+=4) {
+        for (U col=0; col<k; col+=64, out+=384) {
+            for (U j=0; j<128; ++j) {
+                const uint16_t *p=w+(row+j/64)*k+col+j%64;
+                U a=bh_scaled(*p), b=bh_scaled(p[2*k]);
+                invalid |= (a | b) & 0x4007;
+                invalid |= (*p & 0x7fff) >= 0x3400 || (p[2*k] & 0x7fff) >= 0x3400;
+                out[j]=(B)((a>>7 & 127) | (a>>8 & 128));
+                out[128+j]=(B)((b>>7 & 127) | (b>>8 & 128));
+                out[256+j]=(B)((a<<1 & 240) | (b>>3 & 15));
+            }
+        }
+        if (invalid) return 0;
+    }
+    return 1;
+}
+
+/* A sparse linear chain shares one vector of 64 batch elements per
+ * channel. Keep the schedule and packed constants in a single buffer. */
+enum { BH_LAYERS=8, BH_COLS=512, BH_DEGREE=8, BH_BATCH=64, BH_LINE=128 };
+typedef struct {
+    U layers, k, n[BH_LAYERS], relu;
+} BhSparse;
+// Method 11 uses the first reserved word after the shape for padded rows.
+// Zero preserves the original 64-row ABI. Budget includes all resident weights.
+enum { BH_DENSE_COLS=4096, BH_DENSE_WORDS=3*1024*1024, BH_STREAM_WORDS=48*1024*1024 };
+// Old hosts store the logical row count (1..64) immediately after gelu.
+enum { BH_PRENORM = 0x314b4c42 };
+typedef struct { BhSparse shape; U rows, silu, gelu, kind; float ln_eps,rms_eps; } BhDense;
+
+typedef struct {
+    float bias;
+    U count;
+    struct { uint16_t column, half; } pairs[BH_DEGREE];
+} BhRow;
+
+/* Six interleaving shuffle stages transpose tiles with reversed axis
+ * bits. Apply this involution once at pack time to both channel axes. */
+static inline U bh_channel(U c) {
+    return (c & ~63U) | ((c&1)<<5) | ((c&2)<<3) | ((c&4)<<1) |
+           ((c&8)>>1) | ((c&16)>>3) | ((c&32)>>5);
+}
+
+int bh_sparse_check(const BhSparse *spec, U nw, U nx, U ny);
+int bh_sparse_run(const BhSparse *spec, const H *x, H *y, B *scratch);
+typedef struct __attribute__((aligned(128))) {
+    B route[BH_LINE];
+    U diag, weight, in, out, relu;
+    float bias;
+} BhProject;
+int bh_project_plan(const BhSparse *s, BhProject *p);
+#ifdef __HVX__
+void bh_project_run(const BhProject *p, U layers, const H *x, H *y, B *scratch);
+#endif
+/* FUSED_MM uses d.r for post-ops. N FP16 biases follow the matrix. */
+enum { BH_BIAS = 1U, BH_RELU = 2U };
+
+enum {
+    BAD=14,
+    UNSUP=20,
+    SPACE=2,
+    BANK=131072,
+    SLICE=262144,
+    LIMIT=1<<27
+};
+
+typedef struct {
+    U op;
+    U x, w, y;
+    U m, n, k;
+    U ih, iw, r, s, t, p;
+    float a;
+} Op;
+
+typedef struct {
+    U xb, wb, yb;
+    U oh, ow;
+    U dx, dw;
+} Shape;
+
+typedef struct {
+    Op d;
+    Shape z;
+    const B *x, *w;
+    B *y;
+} Job;
+
+typedef struct {
+    U abi;
+    U arch;
+    U hvx_bytes;
+    U workers;
+    U last_vtcm_bytes;
+    U hmx_enabled;
+    U max_k;
+    U max_ops;
+} BhCaps;
+
+_Static_assert(sizeof(Op)==56,"Op ABI");
+_Static_assert(sizeof(BhCaps)==32,"Caps ABI");
+
+int shape(Op d, Shape *z);
+int run(Job j, U id, U nt, B *vtcm);

@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Bounded MIL text frontend. No code evaluation or model-directed file I/O."""
+import plistlib, argparse, math, re, struct, subprocess, sys
+from pathlib import Path
+
+ops = 'input weight conv conv_transpose matmul linear layer_norm rms_norm batch_norm instance_norm softmax scaled_dot_product_attention relu gelu silu max_pool avg_pool resize_bilinear reshape add mul transpose'.split()
+def check(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+def bits(x):
+    return struct.unpack('<I', struct.pack('<f', float(x)))[0]
+
+def split(s):
+    parts, depth, quoted, start = [], 0, False, 0
+    for i,c in enumerate(s):
+        if c=='"': quoted=not quoted
+        if quoted: continue
+        if c in '([<': depth+=1
+        if c in ')]>': depth-=1
+        if c==',' and not depth:
+            parts.append(s[start:i].strip())
+            start=i+1
+    check(not depth and not quoted,'unbalanced MIL')
+    if s[start:].strip(): parts.append(s[start:].strip())
+    return parts
+
+def fields(s):
+    d={}
+    for pair in split(s):
+        k,v=pair.split('=',1)
+        check(k.strip() not in d,'duplicate argument')
+        d[k.strip()]=v.strip()
+    return d
+
+def spec(s):
+    m=re.fullmatch(r'tensor<(\w+),\s*\[([\d, ]*)\]>\s+(\w+)',s)
+    if not m:
+        t,name=s.split()
+        return t,[],name
+    t,d,name=m.groups()
+    dims=list(map(int,split(d)))
+    check(len(dims)<=4 and all(0<x<65536 for x in dims) and math.prod(dims)<=134217728,'shape')
+    return t,dims,name
+
+def lower(text,blob,keys):
+    text=' '.join(text.split())
+    m=re.fullmatch(r'program\(1\.\d+\)\s*(?:\[[^{}]*\]\s*)?\{\s*func main(?:<\w+>)?\s*\(([^{}]*)\)\s*\{([^{}]*)\}\s*->\s*\(([^()]*)\)\s*;\s*\}', text)
+    check(m,'expected one static main function')
+    inputs,body,returns=m.groups()
+    nodes,cache,ids,values,shapes=[],bytearray(),{None:0},{},{}
+    def emit(op,name,dims,args=(),p=(),param=0,offset=0,i8=False):
+        check(len(nodes)<64 and name not in ids,'node limit or duplicate')
+        src=[ids[a] for a in args]
+        nodes.append([ops.index(op)]+[1]*(4-len(dims))+dims+src+[0]*(5-len(src))+list(p)+[0]*(6-len(p))+[param,offset,int(i8),0])
+        ids[name]=len(nodes)
+    for s in split(inputs):
+        t,d,x=spec(s)
+        check(t=='fp16','FP16 inputs only')
+        shapes[x]=d
+        emit('input',x,d)
+    operations=0
+    for stmt in body.split(';'):
+        if not stmt.strip(): continue
+        operations+=1
+        lhs,rhs=stmt.strip().split('=',1)
+        t,d,name=spec(lhs.strip())
+        check(name not in shapes,'duplicate SSA name')
+        shapes[name]=d
+        match=re.fullmatch(r'(\w+)\((.*?)\)\s*(?:\[(.*)\])?',rhs.strip())
+        check(match,'bad instruction '+name)
+        op,s,attrs=match.groups()
+        a=fields(s)
+        attr=fields(attrs or '')
+        if 'milId' in attr:
+            mid=re.fullmatch(r'(?:(?:u?int(?:32|64))[(])?([0-9]+)[)]?',attr['milId'])
+            check(mid and mid[1] not in keys,'invalid milId')
+            keys.append(mid[1])
+        check(set(attr)<=({'name','milId','val','scale'} if op=='const' else {'name','milId'}),'unsupported attributes')
+        if op=='const':
+            val=attr['val']
+            typed=re.fullmatch(r'(?:tensor<[^>]+>|\w+)\((.*)\)',val)
+            check(typed and not a,'invalid const')
+            raw=typed.group(1)
+            if raw.startswith('BLOBFILE('):
+                f=fields(raw[9:-1])
+                check(f['path'] in ('string("@model_path/weights/weight.bin")','string("weight.bin")'),'weight path')
+                off=int(re.fullmatch(r'uint64\((\d+)\)',f['offset']).group(1))
+                magic,kind,size,start=struct.unpack_from('<IIQQ',blob,off)
+                check(t=='fp16' and off>=64 and magic==0xdeadbeef and kind==1 and size==2*math.prod(d) and start>=off+64 and start+size<=len(blob),'blob metadata')
+                data=blob[start:start+size]
+            else:
+                vs=split(raw[1:-1]) if raw.startswith('[') else [raw]
+                check(len(vs)==math.prod(d),'constant shape')
+                values[name]=[v.strip('"') for v in vs]
+                if t not in ('fp16','int8'): continue
+                data=struct.pack('<'+str(len(vs))+('e' if t=='fp16' else 'b'),*map(float if t=='fp16' else int,vs))
+            if len(cache)%2: cache.append(0)
+            scale=bits(attr['scale']) if t=='int8' else 0
+            emit('weight',name,d,param=scale,offset=len(cache),i8=t=='int8')
+            cache.extend(data)
+            continue
+        check(t=='fp16' and op in ops[2:],'unsupported '+op)
+        def get(key,default):
+            v=a.pop(key,None)
+            if v is None:return str(default)
+            vals=values.get(v,[v.strip('"')])
+            check(len(vals)==1,key)
+            return vals[0]
+        def vec(key,default):
+            v=a.pop(key,None)
+            return list(map(int,values[v])) if v is not None else default
+        def uniform(key,default,n=2):
+            v=vec(key,[default]*n)
+            check(len(v)==n and len(set(v))==1,key)
+            return v[0]
+        def flag(key):
+            v=get(key,'false')
+            check(v in ('true','false'),key)
+            return int(v=='true')
+        x=a.pop('query' if op=='scaled_dot_product_attention' else 'x')
+        xd=shapes[x]
+        src=[x]
+        p=[]
+        param=0
+        if op in ('conv','conv_transpose','max_pool','avg_pool'):
+            check(len(xd)==len(d)==4,'NCHW')
+            pool=op.endswith('pool')
+            if pool:
+                k=uniform('kernel_sizes',0)
+                check(not flag('ceil_mode') and not flag('exclude_padding_from_average'),'pool options')
+            else:
+                w=a.pop('weight')
+                src+=[w,a.pop('bias',None)]
+                k=shapes[w][-1]
+            stride=uniform('strides',1)
+            dil=uniform('dilations',1)
+            mode=get('pad_type','valid')
+            pad=uniform('pad',0,4)
+            if mode=='same':
+                check(stride==1 and (k-1)*dil%2==0,'asymmetric SAME')
+                pad=(k-1)*dil//2
+            else: check(mode=='custom' or (mode=='valid' and pad==0),'pad_type')
+            p=[stride,dil,pad,int(get('groups',1)),k]
+        elif op=='linear':
+            src+=[a.pop('weight'),a.pop('bias',None)]
+            p=[0]*5+[2]
+        elif op in ('matmul','add','mul'):
+            src.append(a.pop('y'))
+            if op=='matmul': p=[0]*5+[flag('transpose_x')+2*flag('transpose_y')]
+        elif op.endswith('_norm'):
+            if op=='batch_norm':src+=[a.pop('mean'),a.pop('variance')]
+            if op in ('layer_norm','rms_norm'):
+                check(vec('axes',list(range(len(xd)))) in ([-1],[len(xd)-1]),'norm axes')
+            src+=[a.pop('gamma',None),a.pop('beta',None)]
+            param=bits(get('epsilon',1e-5))
+        elif op=='softmax': check(int(get('axis',-1)) in (-1,len(d)-1),'softmax axis')
+        elif op=='scaled_dot_product_attention':src+=[a.pop('key'),a.pop('value')]
+        elif op=='resize_bilinear':
+            check(get('sampling_mode','DEFAULT')=='STRICT_ALIGN_CORNERS' and
+                  [int(get('target_size_height',1)),int(get('target_size_width',1))]==d[-2:],'resize mode')
+        elif op=='reshape': check(vec('shape',[])==d,'reshape')
+        elif op=='transpose':
+            perm=vec('perm',[])
+            check(sorted(perm)==list(range(len(xd))) and len(xd)==len(d),'perm')
+            p=list(range(4-len(d)))+[i+4-len(d) for i in perm]
+        elif op=='gelu':check(get('mode','EXACT')=='EXACT','GELU mode')
+        check(not a,'unsupported arguments '+str(a))
+        emit(op,name,d,src,p,param)
+    if not keys:keys.extend(map(str,range(operations)))
+    out=[ids[k] for k in split(returns)]
+    check(out==sorted(set(out)),'output order')
+    for i in out:nodes[i-1][-1]=1
+    header=struct.pack('<4I',0x31454e41,1,len(nodes),len(cache))
+    return header+b''.join(struct.pack('<20I',*n) for n in nodes).ljust(5120,bytes(1))+cache
+
+if __name__=='__main__':
+    parser=argparse.ArgumentParser()
+    parser.add_argument('mil',type=Path)
+    parser.add_argument('--weights',type=Path)
+    parser.add_argument('-o',type=Path,required=True)
+    parser.add_argument('--validation',type=Path)
+    parser.add_argument('--version',type=int,default=1)
+    parser.add_argument('--push' ,action='store_true')
+    args=parser.parse_args()
+    keys=[]
+    def report(error=None):
+        if args.validation:
+            result=dict(resultsVersion=args.version,supportOptimizedIOBuffer=False)
+            if error:result['-1']=dict(support=False,errorMsg=error)
+            else:
+                for k in keys:result[k]=dict(support=True,errorMsg='')
+            args.validation.write_bytes(plistlib.dumps(result,fmt=plistlib.FMT_BINARY))
+    try:
+        check(0<=args.version<2**63,'validation version')
+        check(args.mil.stat().st_size<=16<<20 and (not args.weights or args.weights.stat().st_size<=256<<20),'input size')
+        packet=lower(args.mil.read_text(),args.weights.read_bytes() if args.weights else b'',keys)
+        if args.validation or args.push:
+            count=struct.unpack_from('<I',packet,8)[0]
+            check(count<=15,'FastRPC buffer limit')
+
+        tool=Path(__file__).resolve().parents[1]/'build/loader'
+        subprocess.run([tool,'push' if args.push else 'check'],input=packet,check=True)
+        args.o.write_bytes(packet)
+        report()
+    except (TypeError,ValueError,KeyError,AttributeError,IndexError,OverflowError,struct.error,OSError,subprocess.CalledProcessError) as e:
+        if 0<=args.version<2**63:report(str(e))
+        sys.exit('MIL rejected: '+str(e))

@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Adapted from Baldur for Xiaomi Pad 6S Pro (sheng, SM8550)
+ * Qualcomm Hexagon CDSP FastRPC & SMMU layer (UniXNU generic)
  * Hexagon HTP v73 Compute DSP (CDSP / NPU) PAS Cold-Boot, Shared IPCC/SMP2P/GLINK
  * Multiplexer, Apps-SMMU compute-cb@1 Manager, and FastRPC Transport Engine.
  *
  * SM8550 PAS, IPCC and CB1 constants are defined in ShengCdspPlatform.h and QcomScm.h.
- * Opt-in via boot-arg `cdsp=1` or runtime root `sysctl -w hw.baldur_cdsp_probe=1`.
+ * Opt-in via boot-arg `cdsp=1` or runtime root `sysctl -w hw.qcom_cdsp_probe=1`.
  * Zero static C++ constructors; 100% inert until enabled; never invokes PAS_SHUTDOWN.
  */
 #include <stddef.h>
@@ -89,7 +89,7 @@ struct CdspRespSlot {
 	bool                     done;
 	bool                     earlyHint; // Polled independently of rsp.
 	uint64_t                 wantCtx;
-	struct baldur_fastrpc_rsp rsp;
+	struct qcom_fastrpc_rsp rsp;
 };
 
 struct CdspDmaEntry {
@@ -134,14 +134,14 @@ struct CdspReverse {
 	bool                      draining;
 	bool                      stopping;
 	int32_t                   retval;
-	struct baldur_cdsp_invoke_plan plan;
+	struct qcom_cdsp_invoke_plan plan;
 };
 
 struct CdspRuntime {
 	IOLock *lock;
 	IOLock *rpcLock;
 	IOLock *scmLock;
-	BaldurPasScm scm;
+	QcomPasScm scm;
 
 	/* Shared HW windows */
 	MmWin smemW;
@@ -161,7 +161,7 @@ struct CdspRuntime {
 	volatile uint32_t fastrpcUp;
 	volatile uint32_t pendingEv;
 	volatile uint32_t txPending;
-	struct baldur_fastrpc_msg txMsg;
+	struct qcom_fastrpc_msg txMsg;
 
 	/* FastRPC pending response table (protected by lock) */
 	CdspRespSlot resp[kMaxRespSlots];
@@ -186,8 +186,8 @@ struct CdspRuntime {
 	bool                      smrSaved[4];
 	bool                      smmuArmed;
 	bool                      mmuInited;
-	struct baldur_cdsp_mmu    mmu;
-	IOMemoryDescriptor *held[BALDUR_CDSP_MMU_MAX_MAPS];
+	struct qcom_cdsp_mmu    mmu;
+	IOMemoryDescriptor *held[QCOM_CDSP_MMU_MAX_MAPS];
 	uint32_t heldCount;
 	uint32_t dmaDrains;
 	uint32_t pdCloses;
@@ -203,7 +203,7 @@ struct CdspRuntime {
 	uint32_t          smmuGfsr;
 	uint32_t          smmuCbfsr;
 	uint32_t          attrsValid;
-	uint32_t          dspAttrs[BALDUR_CDSP_MAX_DSP_ATTRS];
+	uint32_t          dspAttrs[QCOM_CDSP_MAX_DSP_ATTRS];
 	char              note[96];
 };
 
@@ -300,7 +300,7 @@ void setFail(CdspRuntime *rt, uint32_t stage, int32_t err, const char *msg)
 	__atomic_store_n(&rt->lastErr, err, __ATOMIC_RELEASE);
 	__atomic_store_n(&rt->stage, kStageFailed, __ATOMIC_RELEASE);
 	if (msg) setNote(rt, msg);
-	baldur_boot_log("BALDUR-CDSP: FAIL stage=%u err=%d note=%s\n", stage, err, rt->note);
+	qcom_cdsp_log("QCOM-CDSP: FAIL stage=%u err=%d note=%s\n", stage, err, rt->note);
 }
 
 /* --- SMEM + TCSR HW Mutex #3 --- */
@@ -344,10 +344,10 @@ bool readCrashReason(CdspRuntime *rt)
 	uint32_t at = 0U, sz = 0U;
 	bool found = false;
 	if (qcom_smem_partition(&rt->smem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) == QcomSmemOk &&
-	    qcom_smem_find(&rt->smem, &global, BALDUR_CDSP_CRASH_SMEM_ITEM, &at, &sz) == QcomSmemOk &&
+	    qcom_smem_find(&rt->smem, &global, QCOM_CDSP_CRASH_SMEM_ITEM, &at, &sz) == QcomSmemOk &&
 	    sz > 0U) {
 		found = true;
-	} else if (qcom_smem_find(&rt->smem, &rt->part, BALDUR_CDSP_CRASH_SMEM_ITEM, &at, &sz) == QcomSmemOk &&
+	} else if (qcom_smem_find(&rt->smem, &rt->part, QCOM_CDSP_CRASH_SMEM_ITEM, &at, &sz) == QcomSmemOk &&
 	           sz > 0U) {
 		found = true;
 	}
@@ -362,7 +362,7 @@ bool readCrashReason(CdspRuntime *rt)
 	txt[n] = '\0';
 	if (n == 0U) return false;
 	snprintf(rt->note, sizeof(rt->note), "crash: %s", txt);
-	baldur_boot_log("BALDUR-CDSP: SMEM-601 %s\n", txt);
+	qcom_cdsp_log("QCOM-CDSP: SMEM-601 %s\n", txt);
 	return true;
 }
 
@@ -387,12 +387,12 @@ void cdspIpccDispatch(void *ctx, uint16_t client, uint16_t signal)
 
 void kickCdspSmp2p(CdspRuntime *)
 {
-	(void)baldur_ipcc_send(QCOM_IPCC_CLIENT_CDSP, QCOM_IPCC_SIGNAL_SMP2P);
+	(void)qcom_ipcc_send(QCOM_IPCC_CLIENT_CDSP, QCOM_IPCC_SIGNAL_SMP2P);
 }
 
 void kickCdspGlink(void *)
 {
-	(void)baldur_ipcc_send(QCOM_IPCC_CLIENT_CDSP, QCOM_IPCC_SIGNAL_GLINK_QMP);
+	(void)qcom_ipcc_send(QCOM_IPCC_CLIENT_CDSP, QCOM_IPCC_SIGNAL_GLINK_QMP);
 }
 
 uint32_t waitEvents(CdspRuntime *rt, uint32_t ms)
@@ -420,20 +420,20 @@ void onFastrpcState(void *ctx, QcomGlinkChannel *, int up)
 	auto *rt = static_cast<CdspRuntime *>(ctx);
 	if (!rt) return;
 	__atomic_store_n(&rt->fastrpcUp, up ? 1U : 0U, __ATOMIC_RELEASE);
-	baldur_boot_log("BALDUR-CDSP: glink channel fastrpcglink-apps-dsp %s\n", up ? "UP" : "DOWN");
+	qcom_cdsp_log("QCOM-CDSP: glink channel fastrpcglink-apps-dsp %s\n", up ? "UP" : "DOWN");
 }
 
 void onFastrpcReceive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t len)
 {
 	auto *rt = static_cast<CdspRuntime *>(ctx);
 	if (!rt || !data || len < 12U) return;
-	struct baldur_fastrpc_rsp rsp = {};
-	if (baldur_cdsp_parse_rsp(data, len, &rsp) != 0) return;
+	struct qcom_fastrpc_rsp rsp = {};
+	if (qcom_cdsp_parse_rsp(data, len, &rsp) != 0) return;
 	if (rsp.is_early_wakeup && rsp.reserved == 2U) return;
 
 	IOLockLock(rt->lock);
 	CdspReverse *r = rt->reverse;
-	if (r && r->inflight && baldur_cdsp_ctx_matches(rsp.ctx, r->plan.msg.ctx)) {
+	if (r && r->inflight && qcom_cdsp_ctx_matches(rsp.ctx, r->plan.msg.ctx)) {
 		if (!rsp.is_early_wakeup) {
 			r->retval = rsp.retval;
 			r->inflight = false;
@@ -452,7 +452,7 @@ void onFastrpcReceive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32
 	}
 	for (uint32_t i = 0U; i < kMaxRespSlots; ++i) {
 		if (rt->resp[i].used && !rt->resp[i].done &&
-		    baldur_cdsp_ctx_matches(rsp.ctx, rt->resp[i].wantCtx)) {
+		    qcom_cdsp_ctx_matches(rsp.ctx, rt->resp[i].wantCtx)) {
 			rt->resp[i].rsp  = rsp;
 			__atomic_store_n(&rt->resp[i].earlyHint, rsp.is_early_wakeup, __ATOMIC_RELEASE);
 			__atomic_store_n(&rt->resp[i].done, !rsp.is_early_wakeup, __ATOMIC_RELEASE);
@@ -466,7 +466,7 @@ void onFastrpcReceive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32
 void serviceSmp2p(CdspRuntime *rt)
 {
 	if (!rt->p2p.in) {
-		volatile uint8_t *in = findSmemItem(rt, BALDUR_CDSP_SMP2P_IN_ITEM, nullptr);
+		volatile uint8_t *in = findSmemItem(rt, QCOM_CDSP_SMP2P_IN_ITEM, nullptr);
 		if (!in) return;
 		rt->p2p.in = reinterpret_cast<volatile uint32_t *>(in);
 	}
@@ -480,8 +480,8 @@ void serviceSmp2p(CdspRuntime *rt)
 	}
 	if ((value & kSmp2pHandover) && !rt->handedOver) {
 		rt->handedOver = true;
-		(void)baldur_rpmh_vote_cdsp_proxy(false);
-		baldur_boot_log("BALDUR-CDSP: SMP2P HANDOVER -> dropped proxy nsp.lvl\n");
+		(void)qcom_rpmh_vote_cdsp_proxy(false);
+		qcom_cdsp_log("QCOM-CDSP: SMP2P HANDOVER -> dropped proxy nsp.lvl\n");
 	}
 }
 
@@ -494,7 +494,7 @@ int reverseLookup(void *opaque, const char *path, uint8_t **data, uint32_t *len)
 		if (*p == '/') base = p + 1;
 	}
 	unsigned idx = 0U;
-	if (strcmp(base, "libbaldur_htp_skel.so") == 0 ||
+	if (strcmp(base, "libqcom_htp_skel.so") == 0 ||
 	    strcmp(base, "libqcom_htp_skel.so") == 0) {
 		idx = 0U;
 	} else if (strcmp(base, "libggml-htp-v73.so") == 0) {
@@ -517,7 +517,7 @@ int reverseOpenFd(void *opaque, const char *path, int32_t *outFd, int32_t *outLe
 		if (*p == '/') base = p + 1;
 	}
 	unsigned idx = 0U;
-	if (strcmp(base, "libbaldur_htp_skel.so") == 0 ||
+	if (strcmp(base, "libqcom_htp_skel.so") == 0 ||
 	    strcmp(base, "libqcom_htp_skel.so") == 0) {
 		idx = 0U;
 	} else if (strcmp(base, "libggml-htp-v73.so") == 0) {
@@ -543,7 +543,7 @@ int reverseStat(void *opaque, const char *path, int *isDir, uint64_t *size)
 
 void reverseLog(void *, const char *op, const char *s, uint32_t a, uint32_t b)
 {
-	baldur_boot_log("BALDUR-CDSP: rev %s %s a=%u b=0x%x\n", op ? op : "?", s ? s : "", a, b);
+	qcom_cdsp_log("QCOM-CDSP: rev %s %s a=%u b=0x%x\n", op ? op : "?", s ? s : "", a, b);
 }
 
 void reverseDestroy(CdspReverse *r)
@@ -559,7 +559,7 @@ void reverseDestroy(CdspReverse *r)
 	IOFreeData(r, sizeof(*r));
 }
 
-int reverseLoad(CdspCachedImage &dst, const struct baldur_cdsp_image &src)
+int reverseLoad(CdspCachedImage &dst, const struct qcom_cdsp_image &src)
 {
 	if (src.len == 0U) return 0;
 	if (!src.ptr || src.len > (64U << 20)) return -EINVAL;
@@ -584,23 +584,23 @@ int reversePrepare(CdspRuntime *rt, CdspReverse *r, uint32_t ctx, int32_t result
 	r->in[3] = FLIS_IN_CAP;
 	memset(r->out, 0, sizeof(r->out));
 
-	struct baldur_cdsp_karg a[4] = {
+	struct qcom_cdsp_karg a[4] = {
 		{ r->in, 16U, false, 0U, 0U },
 		{ r->heap + FLIS_PREV_OFF, len, false, 0U, 0U },
 		{ r->out, 16U, false, 0U, 0U },
 		{ r->heap + FLIS_IN_OFF, FLIS_IN_CAP, false, 0U, 0U },
 	};
 
-	uint8_t *va = rt->arenaVa + BALDUR_CDSP_SLOT_SIZE;
+	uint8_t *va = rt->arenaVa + QCOM_CDSP_SLOT_SIZE;
 	const uint64_t seq = __atomic_fetch_add(&rt->nextCtxSeq, 1ULL, __ATOMIC_RELAXED);
-	const uint32_t sc = BALDUR_FRPC_SCALARS_MAKE(r->method, 2U, 2U);
-	const int rc = baldur_cdsp_prepare_invoke(va, BALDUR_CDSP_LISTENER_IOVA, BALDUR_CDSP_SLOT_SIZE,
-	                                          rt->cbReg, BALDUR_CDSP_PD_USER, r->owner->clientId,
+	const uint32_t sc = QCOM_FRPC_SCALARS_MAKE(r->method, 2U, 2U);
+	const int rc = qcom_cdsp_prepare_invoke(va, QCOM_CDSP_LISTENER_IOVA, QCOM_CDSP_SLOT_SIZE,
+	                                          rt->cbReg, QCOM_CDSP_PD_USER, r->owner->clientId,
 	                                          seq, r->handle, sc, a, 4U, &r->plan);
 	if (rc != 0) return rc;
 
 	r->plan.msg.tid = r->owner->clientId + 0x10000; /* Dedicated listener thread ID in UserPD! */
-	r->plan.msg.ctx = baldur_cdsp_make_ctx(seq, 2U, BALDUR_CDSP_PD_USER);
+	r->plan.msg.ctx = qcom_cdsp_make_ctx(seq, 2U, QCOM_CDSP_PD_USER);
 	cleanToPoc(va, r->plan.arena_used, false);
 	__asm__ volatile("dsb sy" ::: "memory");
 
@@ -616,7 +616,7 @@ void reversePumpLocked(CdspRuntime *rt)
 	CdspReverse *r = rt->reverse;
 	if (!r || r->stopping) return;
 
-	uint8_t *va = rt->arenaVa + BALDUR_CDSP_SLOT_SIZE;
+	uint8_t *va = rt->arenaVa + QCOM_CDSP_SLOT_SIZE;
 	if (r->inflight && r->earlyWake) {
 		auto *poll = reinterpret_cast<uint32_t *>(va + 40U * 4U + 384U);
 		if (__atomic_load_n(poll, __ATOMIC_ACQUIRE) == 0xABBCCDDEU) {
@@ -635,18 +635,18 @@ void reversePumpLocked(CdspRuntime *rt)
 	if (r->completed) {
 		r->completed = false;
 		if (r->retval != 0) {
-			baldur_boot_log("BALDUR-CDSP: next2 rv=0x%x\n", static_cast<unsigned>(r->retval));
+			qcom_cdsp_log("QCOM-CDSP: next2 rv=0x%x\n", static_cast<unsigned>(r->retval));
 			r->stopping = true;
 			return;
 		}
 		cleanToPoc(va, r->plan.arena_used, true);
-		struct baldur_cdsp_karg a[4] = {
+		struct qcom_cdsp_karg a[4] = {
 			{ r->in, 16U, false, 0U, 0U },
 			{ nullptr, 0U, false, 0U, 0U },
 			{ r->out, 16U, false, 0U, 0U },
 			{ r->heap + FLIS_IN_OFF, FLIS_IN_CAP, false, 0U, 0U },
 		};
-		baldur_cdsp_complete_invoke(va, &r->plan, r->plan.msg.sc, a, 4U);
+		qcom_cdsp_complete_invoke(va, &r->plan, r->plan.msg.sc, a, 4U);
 
 		uint32_t replyLen = 0U;
 		const uint32_t ctx = r->out[0];
@@ -659,7 +659,7 @@ void reversePumpLocked(CdspRuntime *rt)
 		}
 		const uint32_t revN = __atomic_fetch_add(&rt->revCalls, 1U, __ATOMIC_RELAXED) + 1U;
 		if (r->fs.calls <= 48U) {
-			baldur_boot_log("BALDUR-CDSP: rev#%u ctx=0x%x h=0x%x sc=0x%08x in=%u -> res=0x%x out=%u\n",
+			qcom_cdsp_log("QCOM-CDSP: rev#%u ctx=0x%x h=0x%x sc=0x%08x in=%u -> res=0x%x out=%u\n",
 			                revN, ctx, h, sc, len, static_cast<unsigned>(result), replyLen);
 		}
 		if (result != 0) replyLen = 0U;
@@ -685,7 +685,7 @@ void serviceGlink(CdspRuntime *rt)
 	if (!rt->glinkStarted) return;
 	if (!rt->glink.rx.data) {
 		uint32_t rxSize = 0U;
-		volatile uint8_t *rx = findSmemItem(rt, BALDUR_CDSP_GLINK_RX_ITEM, &rxSize);
+		volatile uint8_t *rx = findSmemItem(rt, QCOM_CDSP_GLINK_RX_ITEM, &rxSize);
 		if (rx && rxSize > 0U) {
 			qcom_glink_set_rx(&rt->glink, rx, rxSize);
 		}
@@ -794,18 +794,18 @@ int loadAndAuthPas(CdspRuntime *rt, uint32_t pasId, uint64_t regionBase, uint64_
 	}
 
 	/* Call PAS_INIT_IMAGE: once invoked, TZ owns XPU lock on metaPa until AUTH_AND_RESET succeeds! */
-	BaldurPasSmcResult res = {};
-	BaldurPasScmStatus st = baldur_pas_init_image(&rt->scm, pasId, metaPa, &res);
-	if (st != BaldurPasScmOk || res.x0 != 0) {
-		baldur_boot_log("BALDUR-CDSP: %s PAS_INIT_IMAGE(%u) failed st=%d x0=%lld\n",
+	QcomPasSmcResult res = {};
+	QcomPasScmStatus st = qcom_pas_init_image(&rt->scm, pasId, metaPa, &res);
+	if (st != QcomPasScmOk || res.x0 != 0) {
+		qcom_cdsp_log("QCOM-CDSP: %s PAS_INIT_IMAGE(%u) failed st=%d x0=%lld\n",
 		                label, pasId, (int)st, (long long)res.x0);
 		/* Intentionally retain metaDesc so XNU never faults on an XPU-locked page. */
 		return -EIO;
 	}
 
-	st = baldur_pas_mem_setup(&rt->scm, pasId, regionBase, span, &res);
-	if (st != BaldurPasScmOk || res.x0 != 0) {
-		baldur_boot_log("BALDUR-CDSP: %s PAS_MEM_SETUP(%u) failed st=%d x0=%lld\n",
+	st = qcom_pas_mem_setup(&rt->scm, pasId, regionBase, span, &res);
+	if (st != QcomPasScmOk || res.x0 != 0) {
+		qcom_cdsp_log("QCOM-CDSP: %s PAS_MEM_SETUP(%u) failed st=%d x0=%lld\n",
 		                label, pasId, (int)st, (long long)res.x0);
 		return -EIO;
 	}
@@ -826,7 +826,7 @@ int loadAndAuthPas(CdspRuntime *rt, uint32_t pasId, uint64_t regionBase, uint64_
 		if (!seg.load) continue;
 		uint64_t off = 0ULL;
 		if (qcom_mdt_place(&blob.image, i, regionBase, regionSize, &off) != QcomMdtOk ||
-		    !baldur_cdsp_carveout_in_bounds(regionBase + off, seg.memory_size, regionBase, regionSize)) {
+		    !qcom_cdsp_carveout_in_bounds(regionBase + off, seg.memory_size, regionBase, regionSize)) {
 			loadOk = false;
 			break;
 		}
@@ -838,12 +838,12 @@ int loadAndAuthPas(CdspRuntime *rt, uint32_t pasId, uint64_t regionBase, uint64_
 				loadOk = false;
 				break;
 			}
-			baldur_cdsp_wc_copy(carv.va + off + done, stage, chunk);
+			qcom_cdsp_wc_copy(carv.va + off + done, stage, chunk);
 			done += chunk;
 		}
 		if (!loadOk) break;
 		if (seg.memory_size > seg.file_size) {
-			baldur_cdsp_wc_zero(carv.va + off + seg.file_size,
+			qcom_cdsp_wc_zero(carv.va + off + seg.file_size,
 			                    static_cast<size_t>(seg.memory_size - seg.file_size));
 		}
 	}
@@ -852,9 +852,9 @@ int loadAndAuthPas(CdspRuntime *rt, uint32_t pasId, uint64_t regionBase, uint64_
 	unmapPhysWin(carv);
 	if (!loadOk) return -EIO;
 
-	st = baldur_pas_auth_and_reset(&rt->scm, pasId, &res);
-	if (st != BaldurPasScmOk || res.x0 != 0) {
-		baldur_boot_log("BALDUR-CDSP: %s PAS_AUTH_AND_RESET(%u) failed st=%d x0=%lld\n",
+	st = qcom_pas_auth_and_reset(&rt->scm, pasId, &res);
+	if (st != QcomPasScmOk || res.x0 != 0) {
+		qcom_cdsp_log("QCOM-CDSP: %s PAS_AUTH_AND_RESET(%u) failed st=%d x0=%lld\n",
 		                label, pasId, (int)st, (long long)res.x0);
 		return -EIO;
 	}
@@ -865,7 +865,7 @@ int loadAndAuthPas(CdspRuntime *rt, uint32_t pasId, uint64_t regionBase, uint64_
 	}
 	metaDesc->complete(kIODirectionInOut);
 	metaDesc->release();
-	baldur_boot_log("BALDUR-CDSP: %s PAS %u auth+reset OK (span=0x%llx calls=%u wq=%u)\n",
+	qcom_cdsp_log("QCOM-CDSP: %s PAS %u auth+reset OK (span=0x%llx calls=%u wq=%u)\n",
 	                label, pasId, (unsigned long long)span, res.calls, res.waitq);
 	return 0;
 }
@@ -936,15 +936,15 @@ void mmuCleanCache(void *, const void *va, size_t bytes)
 bool mmuTlbSyncCb(void *ctx)
 {
 	auto *rt = static_cast<CdspRuntime *>(ctx);
-	if (!rt || !rt->smmuArmed || !rt->cbVa || baldur_apps_smmu_lock()) return false;
+	if (!rt || !rt->smmuArmed || !rt->cbVa || qcom_apps_smmu_lock()) return false;
 	bool ok = smmuTlbSync(rt->cbVa, rt->cbBank & 0xFFFFU);
-	baldur_apps_smmu_unlock();
+	qcom_apps_smmu_unlock();
 	return ok;
 }
 
 int setupCdspSmmu(CdspRuntime *rt)
 {
-	if (!mapPhysWin(rt->smmuW, BALDUR_APPS_SMMU_PA, BALDUR_APPS_SMMU_SIZE, kIOMapInhibitCache)) {
+	if (!mapPhysWin(rt->smmuW, QCOM_APPS_SMMU_PA, QCOM_APPS_SMMU_SIZE, kIOMapInhibitCache)) {
 		return -ENOMEM;
 	}
 
@@ -952,14 +952,14 @@ int setupCdspSmmu(CdspRuntime *rt)
 	rt->arenaBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 	    kernel_task,
 	    static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone),
-	    BALDUR_CDSP_ARENA_IOVA_SIZE, dataMask);
+	    QCOM_CDSP_ARENA_IOVA_SIZE, dataMask);
 	if (!rt->arenaBuf || rt->arenaBuf->prepare(kIODirectionInOut) != kIOReturnSuccess) {
 		if (rt->arenaBuf) { rt->arenaBuf->release(); rt->arenaBuf = nullptr; }
 		return -ENOMEM;
 	}
 	rt->arenaVa = static_cast<uint8_t *>(rt->arenaBuf->getBytesNoCopy());
 	if (!rt->arenaVa) return -ENOMEM;
-	bzero(rt->arenaVa, BALDUR_CDSP_ARENA_IOVA_SIZE);
+	bzero(rt->arenaVa, QCOM_CDSP_ARENA_IOVA_SIZE);
 
 	/* 3 x 4 KiB contiguous static page-table pages: L1, L2_static, L3_arena ([0x60000000, 0x60080000)). */
 	constexpr size_t kPtBytes = 3U * 4096U;
@@ -985,18 +985,18 @@ int setupCdspSmmu(CdspRuntime *rt)
 	auto *l2_static    = reinterpret_cast<uint64_t *>(rt->ptVa + 1U * 4096U);
 	auto *l3Arena = reinterpret_cast<uint64_t *>(rt->ptVa + 2U * 4096U);
 
-	l1[BALDUR_CDSP_ARENA_IOVA_BASE >> 30] = (rt->ptPa + 1ULL * 4096ULL) | 3ULL;
-	const uint32_t l2ArenaIdx = (BALDUR_CDSP_ARENA_IOVA_BASE >> 21) & 0x1FFU;
+	l1[QCOM_CDSP_ARENA_IOVA_BASE >> 30] = (rt->ptPa + 1ULL * 4096ULL) | 3ULL;
+	const uint32_t l2ArenaIdx = (QCOM_CDSP_ARENA_IOVA_BASE >> 21) & 0x1FFU;
 	l2_static[l2ArenaIdx] = (rt->ptPa + 2ULL * 4096ULL) | 3ULL;
 
-	constexpr uint32_t kArenaPages = BALDUR_CDSP_ARENA_IOVA_SIZE / 4096U;
+	constexpr uint32_t kArenaPages = QCOM_CDSP_ARENA_IOVA_SIZE / 4096U;
 	uint32_t pageIdx = 0U;
 	uint64_t off = 0ULL;
-	while (off < BALDUR_CDSP_ARENA_IOVA_SIZE && pageIdx < kArenaPages) {
+	while (off < QCOM_CDSP_ARENA_IOVA_SIZE && pageIdx < kArenaPages) {
 		IOByteCount segLen = 0;
 		const uint64_t pa = rt->arenaBuf->getPhysicalSegment(static_cast<IOByteCount>(off), &segLen, kIOMemoryMapperNone);
 		if (!pa || (pa & 0xFFFULL) != 0ULL || segLen < 4096U) return -EFAULT;
-		const uint64_t rem = BALDUR_CDSP_ARENA_IOVA_SIZE - off;
+		const uint64_t rem = QCOM_CDSP_ARENA_IOVA_SIZE - off;
 		const uint64_t take = ((uint64_t)segLen < rem ? (uint64_t)segLen : rem) & ~0xFFFULL;
 		for (uint64_t p = 0ULL; p < take && pageIdx < kArenaPages; p += 4096ULL, ++pageIdx) {
 			l3Arena[pageIdx] = cdspSmmuLeafCoherent(pa + p);
@@ -1004,10 +1004,10 @@ int setupCdspSmmu(CdspRuntime *rt)
 		off += take;
 	}
 	if (pageIdx != kArenaPages) return -EFAULT;
-	cleanToPoc(rt->arenaVa, BALDUR_CDSP_ARENA_IOVA_SIZE, false);
+	cleanToPoc(rt->arenaVa, QCOM_CDSP_ARENA_IOVA_SIZE, false);
 	cleanToPoc(reinterpret_cast<const void *>(rt->ptVa), kPtBytes, false);
 
-	if (baldur_apps_smmu_lock() != 0) return -EBUSY;
+	if (qcom_apps_smmu_lock() != 0) return -EBUSY;
 
 	const uintptr_t smmuVa = reinterpret_cast<uintptr_t>(rt->smmuW.va);
 	const uint32_t id0 = rd32Abs(smmuVa, 0x20U);
@@ -1018,8 +1018,8 @@ int setupCdspSmmu(CdspRuntime *rt)
 	const uint32_t page = (id1 & (1U << 31)) ? 0x10000U : 0x1000U;
 	const uint32_t numpage = 1U << (((id1 >> 28) & 7U) + 1U);
 	if ((id1 >> 31) != 0U || nsmr == 0U || nsmr > 128U || ncb < 8U || ncb > 128U ||
-	    numpage > 128U || (uint64_t)(numpage + ncb) * page > BALDUR_APPS_SMMU_SIZE) {
-		baldur_apps_smmu_unlock();
+	    numpage > 128U || (uint64_t)(numpage + ncb) * page > QCOM_APPS_SMMU_SIZE) {
+		qcom_apps_smmu_unlock();
 		return -ENODEV;
 	}
 
@@ -1033,22 +1033,22 @@ int setupCdspSmmu(CdspRuntime *rt)
 		sctlrs[b] = rd32Abs(smmuVa, (numpage + b) * page);
 	}
 
-	const uint32_t bank = baldur_dpu_pick_free_bank(smrs, s2crs, scan, sctlrs, ncb);
+	const uint32_t bank = qcom_dpu_pick_free_bank(smrs, s2crs, scan, sctlrs, ncb);
 	if (bank >= ncb) {
-		baldur_apps_smmu_unlock();
+		qcom_apps_smmu_unlock();
 		return -ENOSPC;
 	}
 
 	struct SidSpec { uint16_t sid; uint16_t mask; };
-	static const SidSpec kCb1Sids[BALDUR_CDSP_CB1_SID_COUNT] = {
-		{ BALDUR_CDSP_CB1_SID0, BALDUR_CDSP_CB1_MASK0 },
-		{ BALDUR_CDSP_CB1_SID1, BALDUR_CDSP_CB1_MASK1 },
-		{ BALDUR_CDSP_CB1_SID2, BALDUR_CDSP_CB1_MASK2 },
+	static const SidSpec kCb1Sids[QCOM_CDSP_CB1_SID_COUNT] = {
+		{ QCOM_CDSP_CB1_SID0, QCOM_CDSP_CB1_MASK0 },
+		{ QCOM_CDSP_CB1_SID1, QCOM_CDSP_CB1_MASK1 },
+		{ QCOM_CDSP_CB1_SID2, QCOM_CDSP_CB1_MASK2 },
 	};
 	bool claimed[128] = {};
-	uint32_t chosenSmr[BALDUR_CDSP_CB1_SID_COUNT];
-	for (unsigned k = 0U; k < BALDUR_CDSP_CB1_SID_COUNT; ++k) chosenSmr[k] = ~0U;
-	for (unsigned k = 0U; k < BALDUR_CDSP_CB1_SID_COUNT; ++k) {
+	uint32_t chosenSmr[QCOM_CDSP_CB1_SID_COUNT];
+	for (unsigned k = 0U; k < QCOM_CDSP_CB1_SID_COUNT; ++k) chosenSmr[k] = ~0U;
+	for (unsigned k = 0U; k < QCOM_CDSP_CB1_SID_COUNT; ++k) {
 		uint32_t exact = ~0U;
 		for (uint32_t i = 0U; i < scan; ++i) {
 			if ((smrs[i] >> 31) == 0U) continue;
@@ -1058,14 +1058,14 @@ int setupCdspSmmu(CdspRuntime *rt)
 				if (eSid == kCb1Sids[k].sid && eMask == kCb1Sids[k].mask && exact == ~0U) {
 					exact = i;
 				} else {
-					baldur_apps_smmu_unlock();
+					qcom_apps_smmu_unlock();
 					return -EBUSY;
 				}
 			}
 		}
 		if (exact != ~0U) {
 			if (claimed[exact] || ((s2crs[exact] >> 16) & 3U) == 0U) {
-				baldur_apps_smmu_unlock();
+				qcom_apps_smmu_unlock();
 				return -EBUSY;
 			}
 			chosenSmr[k] = exact;
@@ -1080,7 +1080,7 @@ int setupCdspSmmu(CdspRuntime *rt)
 				}
 			}
 			if (freeIdx == ~0U) {
-				baldur_apps_smmu_unlock();
+				qcom_apps_smmu_unlock();
 				return -ENOSPC;
 			}
 			chosenSmr[k] = freeIdx;
@@ -1090,35 +1090,35 @@ int setupCdspSmmu(CdspRuntime *rt)
 
 	const uintptr_t cbVa = smmuVa + static_cast<uintptr_t>(numpage + bank) * page;
 	const uint32_t oasCode = (id2 >> 4) & 7U;
-	const uint32_t tcr2Val = BALDUR_DPU_SMMU_TCR2_PA(oasCode <= 5U ? oasCode : 2U);
+	const uint32_t tcr2Val = QCOM_DPU_SMMU_TCR2_PA(oasCode <= 5U ? oasCode : 2U);
 	const uint32_t asid = bank & 0xFFFFU;
 
-	wr32Abs(smmuVa, 0x1800U + 4U * bank, BALDUR_DPU_SMMU_CBA2R_VA64);
-	wr32Abs(smmuVa, 0x1000U + 4U * bank, BALDUR_DPU_SMMU_CBAR_S1_BYP);
+	wr32Abs(smmuVa, 0x1800U + 4U * bank, QCOM_DPU_SMMU_CBA2R_VA64);
+	wr32Abs(smmuVa, 0x1000U + 4U * bank, QCOM_DPU_SMMU_CBAR_S1_BYP);
 	wr32Abs(cbVa, 0x10U, tcr2Val);
-	wr32Abs(cbVa, 0x30U, BALDUR_DPU_SMMU_TCR_64GB);
+	wr32Abs(cbVa, 0x30U, QCOM_DPU_SMMU_TCR_64GB);
 	wr32Abs(cbVa, 0x20U, static_cast<uint32_t>(rt->ptPa & 0xFFFFFFFFULL));
 	wr32Abs(cbVa, 0x24U, static_cast<uint32_t>(rt->ptPa >> 32) | (asid << 16));
 	wr32Abs(cbVa, 0x28U, 0U);
 	wr32Abs(cbVa, 0x2CU, 0U);
-	wr32Abs(cbVa, 0x38U, BALDUR_DPU_SMMU_MAIR0);
+	wr32Abs(cbVa, 0x38U, QCOM_DPU_SMMU_MAIR0);
 	wr32Abs(cbVa, 0x3CU, 0U);
 	if (!smmuTlbSync(cbVa, asid)) {
 		wr32Abs(cbVa, 0x20U, 0U);
 		wr32Abs(cbVa, 0x24U, 0U);
-		baldur_apps_smmu_unlock();
+		qcom_apps_smmu_unlock();
 		return -ETIMEDOUT;
 	}
 	wr32Abs(cbVa, 0x58U, rd32Abs(cbVa, 0x58U));
-	wr32Abs(cbVa, 0x00U, BALDUR_DPU_SMMU_SCTLR_ON);
+	wr32Abs(cbVa, 0x00U, QCOM_DPU_SMMU_SCTLR_ON);
 	if ((rd32Abs(cbVa, 0x00U) & 1U) == 0U) {
 		wr32Abs(cbVa, 0x00U, 0U);
-		baldur_apps_smmu_unlock();
+		qcom_apps_smmu_unlock();
 		return -EIO;
 	}
 
 	bool smrOk = true;
-	for (unsigned k = 0U; k < BALDUR_CDSP_CB1_SID_COUNT; ++k) {
+	for (unsigned k = 0U; k < QCOM_CDSP_CB1_SID_COUNT; ++k) {
 		const uint32_t idx = chosenSmr[k];
 		rt->smrIdx[k]   = idx;
 		rt->oldSmr[k]   = smrs[idx];
@@ -1135,7 +1135,7 @@ int setupCdspSmmu(CdspRuntime *rt)
 		}
 	}
 	if (!smrOk) {
-		for (unsigned k = 0U; k < BALDUR_CDSP_CB1_SID_COUNT; ++k) {
+		for (unsigned k = 0U; k < QCOM_CDSP_CB1_SID_COUNT; ++k) {
 			if (!rt->smrSaved[k]) continue;
 			wr32Abs(smmuVa, 0x800U + 4U * rt->smrIdx[k], rt->oldSmr[k]);
 			wr32Abs(smmuVa, 0xC00U + 4U * rt->smrIdx[k], rt->oldS2cr[k]);
@@ -1143,21 +1143,21 @@ int setupCdspSmmu(CdspRuntime *rt)
 		}
 		wr32Abs(cbVa, 0x00U, 0U);
 		(void)smmuTlbSync(cbVa, asid);
-		baldur_apps_smmu_unlock();
+		qcom_apps_smmu_unlock();
 		return -EIO;
 	}
 
 	rt->cbBank    = bank;
-	rt->cbReg     = BALDUR_CDSP_CB1_REG;
+	rt->cbReg     = QCOM_CDSP_CB1_REG;
 	rt->cbVa      = cbVa;
 	rt->smmuArmed = true;
-	baldur_apps_smmu_unlock();
+	qcom_apps_smmu_unlock();
 
-	struct baldur_cdsp_mmu_ops mops = {
+	struct qcom_cdsp_mmu_ops mops = {
 		rt, mmuAllocPtPage, mmuFreePtPage, mmuCleanCache, mmuTlbSyncCb
 	};
-	rt->mmuInited = baldur_cdsp_mmu_init(&rt->mmu, &mops, l1, l2_static);
-	baldur_boot_log("BALDUR-CDSP: Apps-SMMU compute-cb@%u ready bank=%u smr=%u,%u,%u\n",
+	rt->mmuInited = qcom_cdsp_mmu_init(&rt->mmu, &mops, l1, l2_static);
+	qcom_cdsp_log("QCOM-CDSP: Apps-SMMU compute-cb@%u ready bank=%u smr=%u,%u,%u\n",
 	                rt->cbReg, rt->cbBank, rt->smrIdx[0], rt->smrIdx[1], rt->smrIdx[2]);
 	return rt->mmuInited ? 0 : -ENOMEM;
 }
@@ -1380,7 +1380,7 @@ int smokeVerifyFusedPlan(uint32_t targetArch, uint32_t *opCountOut, uint32_t *op
 
 int cdspInvokeRaw(CdspRuntime *rt, uint32_t pd, int32_t clientId,
                   uint32_t handle, uint32_t sc,
-                  struct baldur_cdsp_karg *args, uint32_t nbufs,
+                  struct qcom_cdsp_karg *args, uint32_t nbufs,
                   uint32_t timeoutMs, int32_t *dspRvOut)
 {
 	if (!rt || !rt->smmuArmed || __atomic_load_n(&rt->fastrpcUp, __ATOMIC_ACQUIRE) == 0U) {
@@ -1400,9 +1400,9 @@ int cdspInvokeRaw(CdspRuntime *rt, uint32_t pd, int32_t clientId,
 	}
 
 	const uint64_t seq = __atomic_fetch_add(&rt->nextCtxSeq, 1ULL, __ATOMIC_RELAXED);
-	struct baldur_cdsp_invoke_plan plan = {};
-	int rc = baldur_cdsp_prepare_invoke(rt->arenaVa, BALDUR_CDSP_ARENA_IOVA_BASE,
-	                                    BALDUR_CDSP_SLOT_SIZE,
+	struct qcom_cdsp_invoke_plan plan = {};
+	int rc = qcom_cdsp_prepare_invoke(rt->arenaVa, QCOM_CDSP_ARENA_IOVA_BASE,
+	                                    QCOM_CDSP_SLOT_SIZE,
 	                                    rt->cbReg, pd, clientId, seq, handle, sc,
 	                                    args, nbufs, &plan);
 	if (rc != 0) {
@@ -1461,7 +1461,7 @@ int cdspInvokeRaw(CdspRuntime *rt, uint32_t pd, int32_t clientId,
 	}
 
 	bool got = false;
-	struct baldur_fastrpc_rsp rsp = {};
+	struct qcom_fastrpc_rsp rsp = {};
 	IOLockLock(rt->lock);
 	while (!__atomic_load_n(&resp.done, __ATOMIC_ACQUIRE)) {
 		uint64_t until = dl;
@@ -1489,7 +1489,7 @@ int cdspInvokeRaw(CdspRuntime *rt, uint32_t pd, int32_t clientId,
 	if (!got) {
 		rt->smmuGfsr = rd32Abs(reinterpret_cast<uintptr_t>(rt->smmuW.va), 0x48U);
 		rt->smmuCbfsr = rd32Abs(rt->cbVa, 0x58U);
-		baldur_boot_log("BALDUR-CDSP: invoke timeout handle=%u sc=0x%08x pid=%d tid=%d rev=%u\n",
+		qcom_cdsp_log("QCOM-CDSP: invoke timeout handle=%u sc=0x%08x pid=%d tid=%d rev=%u\n",
 		                handle, sc, plan.msg.pid, plan.msg.tid,
 		                __atomic_load_n(&rt->revCalls, __ATOMIC_RELAXED));
 		__atomic_fetch_add(&rt->invokeErr, 1U, __ATOMIC_RELAXED);
@@ -1500,7 +1500,7 @@ int cdspInvokeRaw(CdspRuntime *rt, uint32_t pd, int32_t clientId,
 	if (dspRvOut) *dspRvOut = rsp.retval;
 	if (rsp.retval == 0) {
 		cleanToPoc(rt->arenaVa, plan.arena_used, true);
-		baldur_cdsp_complete_invoke(rt->arenaVa, &plan, sc, args, nbufs);
+		qcom_cdsp_complete_invoke(rt->arenaVa, &plan, sc, args, nbufs);
 		__atomic_fetch_add(&rt->invokeOk, 1U, __ATOMIC_RELAXED);
 	} else {
 		__atomic_fetch_add(&rt->invokeErr, 1U, __ATOMIC_RELAXED);
@@ -1512,12 +1512,12 @@ int cdspInvokeRaw(CdspRuntime *rt, uint32_t pd, int32_t clientId,
 int queryInfo(CdspRuntime *rt, uint32_t pd, int32_t id, uint32_t *attrs, int32_t *rv)
 {
 	uint32_t wire[256] = {}, count = 255U;
-	baldur_cdsp_karg a[] = {
+	qcom_cdsp_karg a[] = {
 		{ &count, 4U, false, 0U, 0U },
 		{ wire + 1, 255U * 4U, false, 0U, 0U }
 	};
-	int rc = cdspInvokeRaw(rt, pd, id, BALDUR_FRPC_HDL_DSP_UTILS,
-	                       BALDUR_FRPC_SC_DSP_GET_INFO, a, 2U, 3000U, rv);
+	int rc = cdspInvokeRaw(rt, pd, id, QCOM_FRPC_HDL_DSP_UTILS,
+	                       QCOM_FRPC_SC_DSP_GET_INFO, a, 2U, 3000U, rv);
 	if (rc || *rv) return rc;
 	if (!wire[6]) return -EPROTO;
 	memcpy(attrs, wire, sizeof(rt->dspAttrs));
@@ -1532,7 +1532,7 @@ void cdspWorkerThread(void *arg, wait_result_t)
 	if (!rt) return;
 
 	/* Wait for the sheng A740 HFI and the shared ADSP transport before PAS. */
-	for (unsigned w = 0U; !sheng_gpu_hfi_ready() || baldur_adsp_boot_state() != 2U; ++w) {
+	for (unsigned w = 0U; !sheng_gpu_hfi_ready() || qcom_adsp_boot_state() != 2U; ++w) {
 		if (w >= 200U) {
 			setFail(rt, kStageOff, -ETIMEDOUT,
 			    !sheng_gpu_hfi_ready() ? "A740 HFI not ready" : "ADSP not ready");
@@ -1542,7 +1542,7 @@ void cdspWorkerThread(void *arg, wait_result_t)
 	}
 
 	__atomic_store_n(&rt->stage, kStageLoadingFw, __ATOMIC_RELEASE);
-	baldur_boot_log("BALDUR-CDSP: loading cdsp_dtb & cdsp split MDT from modem FAT16...\n");
+	qcom_cdsp_log("QCOM-CDSP: loading cdsp_dtb & cdsp split MDT from modem FAT16...\n");
 	SplitBlob dtbBlob = {}, cdspBlob = {};
 	int rc = loadSplitFromModem("cdsp_dtb", dtbBlob);
 	if (rc != 0) {
@@ -1557,24 +1557,24 @@ void cdspWorkerThread(void *arg, wait_result_t)
 	}
 
 	__atomic_store_n(&rt->stage, kStageSmemIpc, __ATOMIC_RELEASE);
-	if (!mapPhysWin(rt->smemW, BALDUR_SMEM_PA, BALDUR_SMEM_SIZE, kIOMapWriteCombineCache) ||
-	    !mapPhysWin(rt->mutexW, BALDUR_TCSR_MUTEX3_PA, 0x1000ULL, kIOMapInhibitCache)) {
+	if (!mapPhysWin(rt->smemW, QCOM_SMEM_PA, QCOM_SMEM_SIZE, kIOMapWriteCombineCache) ||
+	    !mapPhysWin(rt->mutexW, QCOM_TCSR_MUTEX3_PA, 0x1000ULL, kIOMapInhibitCache)) {
 		freeSplitBlob(cdspBlob);
 		freeSplitBlob(dtbBlob);
 		setFail(rt, kStageSmemIpc, -ENOMEM, "map SMEM/TCSR failed");
 		return;
 	}
 	rt->smem.base = rt->smemW.va;
-	rt->smem.size = static_cast<uint32_t>(BALDUR_SMEM_SIZE);
-	if (qcom_smem_partition(&rt->smem, QCOM_SMEM_HOST_APPS, BALDUR_CDSP_SMEM_PID, &rt->part) != QcomSmemOk) {
+	rt->smem.size = static_cast<uint32_t>(QCOM_SMEM_SIZE);
+	if (qcom_smem_partition(&rt->smem, QCOM_SMEM_HOST_APPS, QCOM_CDSP_SMEM_PID, &rt->part) != QcomSmemOk) {
 		freeSplitBlob(cdspBlob);
 		freeSplitBlob(dtbBlob);
 		setFail(rt, kStageSmemIpc, -ENOENT, "SMEM partition (0,5) missing");
 		return;
 	}
 
-	rc = allocSmemItem(rt, BALDUR_CDSP_SMP2P_OUT_ITEM, QCOM_SMP2P_ITEM_BYTES);
-	volatile uint8_t *smpOut = (rc == 0) ? findSmemItem(rt, BALDUR_CDSP_SMP2P_OUT_ITEM, nullptr) : nullptr;
+	rc = allocSmemItem(rt, QCOM_CDSP_SMP2P_OUT_ITEM, QCOM_SMP2P_ITEM_BYTES);
+	volatile uint8_t *smpOut = (rc == 0) ? findSmemItem(rt, QCOM_CDSP_SMP2P_OUT_ITEM, nullptr) : nullptr;
 	if (rc != 0 || !smpOut) {
 		freeSplitBlob(cdspBlob);
 		freeSplitBlob(dtbBlob);
@@ -1582,14 +1582,14 @@ void cdspWorkerThread(void *arg, wait_result_t)
 		return;
 	}
 	qcom_smp2p_init_out(&rt->p2p, reinterpret_cast<volatile uint32_t *>(smpOut),
-	                    QCOM_SMEM_HOST_APPS, BALDUR_CDSP_SMEM_PID);
+	                    QCOM_SMEM_HOST_APPS, QCOM_CDSP_SMEM_PID);
 	(void)qcom_smp2p_add_entry(&rt->p2p, "master-kernel");
 	(void)qcom_smp2p_add_entry(&rt->p2p, "rdbg");
 
 	/* Register CDSP doorbells on shared IPCC SPI 246 (coexists with ADSP!). */
-	rc = baldur_ipcc_register(QCOM_IPCC_CLIENT_CDSP, QCOM_IPCC_SIGNAL_SMP2P, &cdspIpccDispatch, rt);
+	rc = qcom_ipcc_register(QCOM_IPCC_CLIENT_CDSP, QCOM_IPCC_SIGNAL_SMP2P, &cdspIpccDispatch, rt);
 	if (rc == 0) {
-		rc = baldur_ipcc_register(QCOM_IPCC_CLIENT_CDSP, QCOM_IPCC_SIGNAL_GLINK_QMP, &cdspIpccDispatch, rt);
+		rc = qcom_ipcc_register(QCOM_IPCC_CLIENT_CDSP, QCOM_IPCC_SIGNAL_GLINK_QMP, &cdspIpccDispatch, rt);
 	}
 	if (rc != 0) {
 		freeSplitBlob(cdspBlob);
@@ -1601,10 +1601,10 @@ void cdspWorkerThread(void *arg, wait_result_t)
 	kickCdspSmp2p(rt);
 
 	/* Best-effort AOSS QMP load_state + required proxy RPMh vote (cx/mxc/nsp/xo). */
-	const int qmpRc = baldur_aoss_qmp_send_msg("{class: image, res: load_state, name: cdsp, val: on}", 1000U);
-	baldur_boot_log("BALDUR-CDSP: AOSS QMP load_state rc=%d\n", qmpRc);
+	const int qmpRc = qcom_aoss_qmp_send_msg("{class: image, res: load_state, name: cdsp, val: on}", 1000U);
+	qcom_cdsp_log("QCOM-CDSP: AOSS QMP load_state rc=%d\n", qmpRc);
 
-	rc = baldur_rpmh_vote_cdsp_proxy(true);
+	rc = qcom_rpmh_vote_cdsp_proxy(true);
 	if (rc != 0) {
 		freeSplitBlob(cdspBlob);
 		freeSplitBlob(dtbBlob);
@@ -1614,20 +1614,20 @@ void cdspWorkerThread(void *arg, wait_result_t)
 
 	/* Authenticate & boot CDSP DTB (PAS 37) then CDSP ELF (PAS 18). */
 	__atomic_store_n(&rt->stage, kStageAuthDtb, __ATOMIC_RELEASE);
-	rc = loadAndAuthPas(rt, BALDUR_CDSP_DTB_PAS_ID, BALDUR_CDSP_DTB_PA, BALDUR_CDSP_DTB_SIZE, dtbBlob, "cdsp_dtb");
+	rc = loadAndAuthPas(rt, QCOM_CDSP_DTB_PAS_ID, QCOM_CDSP_DTB_PA, QCOM_CDSP_DTB_SIZE, dtbBlob, "cdsp_dtb");
 	freeSplitBlob(dtbBlob);
 	if (rc != 0) {
 		freeSplitBlob(cdspBlob);
-		(void)baldur_rpmh_vote_cdsp_proxy(false);
+		(void)qcom_rpmh_vote_cdsp_proxy(false);
 		setFail(rt, kStageAuthDtb, rc, "PAS 37 cdsp_dtb auth failed");
 		return;
 	}
 
 	__atomic_store_n(&rt->stage, kStageAuthCdsp, __ATOMIC_RELEASE);
-	rc = loadAndAuthPas(rt, BALDUR_CDSP_PAS_ID, BALDUR_CDSP_PA, BALDUR_CDSP_SIZE, cdspBlob, "cdsp");
+	rc = loadAndAuthPas(rt, QCOM_CDSP_PAS_ID, QCOM_CDSP_PA, QCOM_CDSP_SIZE, cdspBlob, "cdsp");
 	freeSplitBlob(cdspBlob);
 	if (rc != 0) {
-		(void)baldur_rpmh_vote_cdsp_proxy(false);
+		(void)qcom_rpmh_vote_cdsp_proxy(false);
 		setFail(rt, kStageAuthCdsp, rc, "PAS 18 cdsp auth failed");
 		return;
 	}
@@ -1649,16 +1649,16 @@ void cdspWorkerThread(void *arg, wait_result_t)
 	}
 	if (!ready) {
 		uint32_t inAt = 0U, inSz = 0U, outAt = 0U, outSz = 0U;
-		const int rcIn = qcom_smem_find(&rt->smem, &rt->part, BALDUR_CDSP_SMP2P_IN_ITEM, &inAt, &inSz);
-		const int rcOut = qcom_smem_find(&rt->smem, &rt->part, BALDUR_CDSP_SMP2P_OUT_ITEM, &outAt, &outSz);
+		const int rcIn = qcom_smem_find(&rt->smem, &rt->part, QCOM_CDSP_SMP2P_IN_ITEM, &inAt, &inSz);
+		const int rcOut = qcom_smem_find(&rt->smem, &rt->part, QCOM_CDSP_SMP2P_OUT_ITEM, &outAt, &outSz);
 		uint32_t h0 = 0U, h1 = 0U, h2 = 0U, h3 = 0U, h4 = 0U;
 		if (rcIn == QcomSmemOk && inSz >= 20U) {
 			volatile const uint32_t *inW = reinterpret_cast<volatile const uint32_t *>(rt->smemW.va + inAt);
 			h0 = inW[0]; h1 = inW[1]; h2 = inW[2]; h3 = inW[3]; h4 = inW[4];
 		}
 		uint32_t hubIrqs = 0U, hubUnh = 0U, hubStorm = 0U;
-		baldur_ipcc_get_stats(&hubIrqs, &hubUnh, &hubStorm);
-		baldur_boot_log("BALDUR-CDSP: Stage 5 timeout slave=0x%x ipcc=%u hub=%u/%u/%u "
+		qcom_ipcc_get_stats(&hubIrqs, &hubUnh, &hubStorm);
+		qcom_cdsp_log("QCOM-CDSP: Stage 5 timeout slave=0x%x ipcc=%u hub=%u/%u/%u "
 		                "part=0x%x/0x%x smem432=(%d,%u) smem94=(%d,%u:%08x,%08x,%08x,%08x,%08x)\n",
 		                __atomic_load_n(&rt->slaveBits, __ATOMIC_ACQUIRE),
 		                __atomic_load_n(&rt->ipccIrqs, __ATOMIC_RELAXED),
@@ -1666,12 +1666,12 @@ void cdspWorkerThread(void *arg, wait_result_t)
 		                rt->part.offset, rt->part.size, rcOut, outSz,
 		                rcIn, inSz, h0, h1, h2, h3, h4);
 		const bool hasCrash = readCrashReason(rt);
-		(void)baldur_rpmh_vote_cdsp_proxy(false);
+		(void)qcom_rpmh_vote_cdsp_proxy(false);
 		setFail(rt, kStageWaitReady, -ETIMEDOUT,
 		        hasCrash ? nullptr : "SMP2P READY timeout");
 		return;
 	}
-	baldur_boot_log("BALDUR-CDSP: Hexagon HTP v73 SMP2P READY! slave=0x%x\n",
+	qcom_cdsp_log("QCOM-CDSP: Hexagon HTP v73 SMP2P READY! slave=0x%x\n",
 	                __atomic_load_n(&rt->slaveBits, __ATOMIC_ACQUIRE));
 
 	/* Configure Apps-SMMU compute-cb@1 (reg=1, coherent WBWA). */
@@ -1684,11 +1684,11 @@ void cdspWorkerThread(void *arg, wait_result_t)
 
 	/* Start SMEM GLINK on partition (0, 5) and register "fastrpcglink-apps-dsp". */
 	__atomic_store_n(&rt->stage, kStageGlink, __ATOMIC_RELEASE);
-	rc = allocSmemItem(rt, BALDUR_CDSP_GLINK_DESC_ITEM, 32U);
-	if (rc == 0) rc = allocSmemItem(rt, BALDUR_CDSP_GLINK_TX_ITEM, kGlinkTxSize);
+	rc = allocSmemItem(rt, QCOM_CDSP_GLINK_DESC_ITEM, 32U);
+	if (rc == 0) rc = allocSmemItem(rt, QCOM_CDSP_GLINK_TX_ITEM, kGlinkTxSize);
 	uint32_t dl = 0, tl = 0;
-	auto *descVa = rc ? nullptr : findSmemItem(rt, BALDUR_CDSP_GLINK_DESC_ITEM, &dl);
-	auto *txVa = rc ? nullptr : findSmemItem(rt, BALDUR_CDSP_GLINK_TX_ITEM, &tl);
+	auto *descVa = rc ? nullptr : findSmemItem(rt, QCOM_CDSP_GLINK_DESC_ITEM, &dl);
+	auto *txVa = rc ? nullptr : findSmemItem(rt, QCOM_CDSP_GLINK_TX_ITEM, &tl);
 	if (rc || !descVa || !txVa || dl != 32U || tl != kGlinkTxSize) {
 		setFail(rt, kStageGlink, rc ? rc : -EINVAL, "GLINK SMEM descriptor/TX");
 		return;
@@ -1714,7 +1714,7 @@ void cdspWorkerThread(void *arg, wait_result_t)
 		(void)waitEvents(rt, 20U);
 	}
 	if (__atomic_load_n(&rt->fastrpcUp, __ATOMIC_ACQUIRE) == 0U) {
-		baldur_boot_log("BALDUR-CDSP: rxLen=%u broken=%u ver=%u open=%u ack=%u unknown=%s\n",
+		qcom_cdsp_log("QCOM-CDSP: rxLen=%u broken=%u ver=%u open=%u ack=%u unknown=%s\n",
 		    rt->glink.rx.length, rt->glink.broken, rt->glink.version_agreed,
 		    rt->fastrpcCh->remote_open, rt->fastrpcCh->open_acked, rt->glink.unknown_names);
 		setFail(rt, kStageGlink, -ETIMEDOUT, "fastrpcglink-apps-dsp OPEN timeout");
@@ -1727,19 +1727,19 @@ void cdspWorkerThread(void *arg, wait_result_t)
 	auto selfTestFn = [](void *p, wait_result_t) {
 		auto *r = static_cast<CdspRuntime *>(p);
 		uint32_t tgid = 1000U;
-		struct baldur_cdsp_karg a0[1] = {
+		struct qcom_cdsp_karg a0[1] = {
 			{ &tgid, sizeof(tgid), false, 0U, 0U }
 		};
 		int32_t rv = -1;
-		int trc = cdspInvokeRaw(r, BALDUR_CDSP_PD_ROOT, 1000,
-		                        BALDUR_FRPC_HDL_INIT, BALDUR_FRPC_SC_INIT_ATTACH,
+		int trc = cdspInvokeRaw(r, QCOM_CDSP_PD_ROOT, 1000,
+		                        QCOM_FRPC_HDL_INIT, QCOM_FRPC_SC_INIT_ATTACH,
 		                        a0, 1U, 3000U, &rv);
-		baldur_boot_log("BALDUR-CDSP: Root PD INIT_ATTACH rc=%d rv=%d\n", trc, rv);
+		qcom_cdsp_log("QCOM-CDSP: Root PD INIT_ATTACH rc=%d rv=%d\n", trc, rv);
 		if (trc == 0 && rv == 0) {
-			uint32_t attrs[BALDUR_CDSP_MAX_DSP_ATTRS] = {};
+			uint32_t attrs[QCOM_CDSP_MAX_DSP_ATTRS] = {};
 			int32_t drv = -1;
-			int drc = queryInfo(r, BALDUR_CDSP_PD_ROOT, 1000, attrs, &drv);
-			baldur_boot_log("BALDUR-CDSP: GET_DSP_INFO rc=%d rv=%d arch=%x hvx128=%u vtcmPage=%u hmxDepth=%u\n",
+			int drc = queryInfo(r, QCOM_CDSP_PD_ROOT, 1000, attrs, &drv);
+			qcom_cdsp_log("QCOM-CDSP: GET_DSP_INFO rc=%d rv=%d arch=%x hvx128=%u vtcmPage=%u hmxDepth=%u\n",
 			                drc, drv, attrs[6], attrs[3], attrs[4], attrs[7]);
 			if (drc == 0 && drv == 0) {
 				IOLockLock(r->lock);
@@ -1753,7 +1753,7 @@ void cdspWorkerThread(void *arg, wait_result_t)
 			setFail(r, kStageSelfTest, trc ? trc : rv, "INIT_ATTACH");
 			return;
 		}
-		if (!baldur_cdsp_service_publish()) {
+		if (!qcom_cdsp_service_publish()) {
 			setFail(r, kStageSelfTest, -EIO, "IOService publication");
 			return;
 		}
@@ -1761,7 +1761,7 @@ void cdspWorkerThread(void *arg, wait_result_t)
 		setNote(r, "READY+HTP_INFO+IOKit");
 		__atomic_store_n(&r->stage, kStageReady, __ATOMIC_RELEASE);
 		IOLockUnlock(r->lock);
-		baldur_boot_log("BALDUR-CDSP: BaldurCdsp and UserClient registered\n");
+		qcom_cdsp_log("QCOM-CDSP: QcomCdsp and UserClient registered\n");
 	};
 	if (kernel_thread_start(selfTestFn, rt, &testThr) == KERN_SUCCESS) {
 		thread_deallocate(testThr);
@@ -1811,7 +1811,7 @@ int triggerCdspBootOnce(void)
 		__atomic_store_n(&gCdspStartFlag, 0U, __ATOMIC_RELEASE);
 		return -ENOMEM;
 	}
-	baldur_pas_scm_init(&rt->scm, rt->scmLock);
+	qcom_pas_scm_init(&rt->scm, rt->scmLock);
 	setNote(rt, "starting");
 	__atomic_store_n(&gCdsp, rt, __ATOMIC_RELEASE);
 
@@ -1826,7 +1826,7 @@ int triggerCdspBootOnce(void)
 	return 0;
 }
 
-/* --- Sysctls: hw.baldur_cdsp_status (RO) and hw.baldur_cdsp_probe (RW) --- */
+/* --- Sysctls: hw.qcom_cdsp_status (RO) and hw.qcom_cdsp_probe (RW) --- */
 
 static int
 cdsp_status_read SYSCTL_HANDLER_ARGS
@@ -1837,17 +1837,17 @@ cdsp_status_read SYSCTL_HANDLER_ARGS
 	int n = 0;
 	if (!rt) {
 		n = snprintf(buf, sizeof(buf),
-		    "state=0 ready=0 note=inert(enable via cdsp=1 or hw.baldur_cdsp_probe=1)");
+		    "state=0 ready=0 note=inert(enable via cdsp=1 or hw.qcom_cdsp_probe=1)");
 	} else {
 		uint32_t ipccIrqs = 0U, ipccUnh = 0U, ipccStorm = 0U;
-		baldur_ipcc_get_stats(&ipccIrqs, &ipccUnh, &ipccStorm);
+		qcom_ipcc_get_stats(&ipccIrqs, &ipccUnh, &ipccStorm);
 		IOLockLock(rt->lock);
 		n = snprintf(buf, sizeof(buf),
 		    "state=%u ready=%u err=%d slave=0x%x glink=%u cb_reg=%u bank=%u "
 		    "gfsr=0x%x cbfsr=0x%x ok=%u fail=%u rev=%u ipcc=%u(hub=%u/%u/%u) "
 		    "attrs=%u(arch=0x%x,hvx128=%u,vtcmPage=%u,hmxDepth=%u) maps=%u close=%u/%u drain=%u held=%u poison=%u note=%s",
 		    __atomic_load_n(&rt->stage, __ATOMIC_ACQUIRE),
-		    baldur_cdsp_ready(),
+		    qcom_cdsp_ready(),
 		    __atomic_load_n(&rt->lastErr, __ATOMIC_ACQUIRE),
 		    __atomic_load_n(&rt->slaveBits, __ATOMIC_ACQUIRE),
 		    __atomic_load_n(&rt->fastrpcUp, __ATOMIC_ACQUIRE),
@@ -1870,7 +1870,7 @@ static int
 cdsp_probe_ctl SYSCTL_HANDLER_ARGS
 {
 	(void)arg1; (void)arg2;
-	int val = baldur_cdsp_ready();
+	int val = qcom_cdsp_ready();
 	if (req->newptr && req->newlen != sizeof(val)) return EINVAL;
 	int err = sysctl_handle_int(oidp, &val, 0, req);
 	if (err || !req->newptr) return err;
@@ -1903,13 +1903,13 @@ cdsp_direct_smoke_ctl SYSCTL_HANDLER_ARGS
 	if (err || !req->newptr) return err;
 	if (val != 1) return EINVAL;
 
-	if (!baldur_cdsp_ready()) {
+	if (!qcom_cdsp_ready()) {
 		snprintf(gDirectSmokeText, sizeof(gDirectSmokeText), "rc=-ENXIO not_ready");
 		__atomic_store_n(&gDirectSmokeResult, -ENXIO, __ATOMIC_RELAXED);
 		return 0;
 	}
 
-	void *sess = baldur_cdsp_session_open();
+	void *sess = qcom_cdsp_session_open();
 	if (!sess) {
 		snprintf(gDirectSmokeText, sizeof(gDirectSmokeText), "rc=-ENOMEM open_failed");
 		__atomic_store_n(&gDirectSmokeResult, -ENOMEM, __ATOMIC_RELAXED);
@@ -1917,20 +1917,20 @@ cdsp_direct_smoke_ctl SYSCTL_HANDLER_ARGS
 	}
 
 	int rc = 0;
-	struct baldur_cdsp_attach_req areq = {};
-	struct baldur_cdsp_attach_out aout = {};
-	struct baldur_cdsp_dsp_info_out info = {};
-	struct baldur_cdsp_alloc_dma_out dma = {};
+	struct qcom_cdsp_attach_req areq = {};
+	struct qcom_cdsp_attach_out aout = {};
+	struct qcom_cdsp_dsp_info_out info = {};
+	struct qcom_cdsp_alloc_dma_out dma = {};
 	uint64_t t0 = 0ULL, t1 = 0ULL, ns = 0ULL;
 	uint32_t arch = 0U, hvx = 0U;
 	bool dmaOk = false;
 
-	areq.pd = BALDUR_CDSP_PD_ROOT;
+	areq.pd = QCOM_CDSP_PD_ROOT;
 	areq.attrs = 0U;
-	rc = baldur_cdsp_session_attach(sess, &areq, &aout);
+	rc = qcom_cdsp_session_attach(sess, &areq, &aout);
 	if (rc == 0 && aout.dsp_retval == 0) {
 		t0 = mach_absolute_time();
-		rc = baldur_cdsp_session_get_dsp_info(sess, &info);
+		rc = qcom_cdsp_session_get_dsp_info(sess, &info);
 		t1 = mach_absolute_time();
 		absolutetime_to_nanoseconds(t1 - t0, &ns);
 		if (rc == 0 && info.dsp_retval == 0 && info.count >= 8U) {
@@ -1944,18 +1944,18 @@ cdsp_direct_smoke_ctl SYSCTL_HANDLER_ARGS
 	}
 
 	if (rc == 0) {
-		rc = baldur_cdsp_session_alloc_dma(sess, 4096U, &dma);
+		rc = qcom_cdsp_session_alloc_dma(sess, 4096U, &dma);
 		if (rc == 0 && dma.handle != 0U && dma.iova != 0U) {
 			auto *desc = static_cast<IOBufferMemoryDescriptor *>(
-				baldur_cdsp_session_lookup_dma_desc(sess, dma.handle));
+				qcom_cdsp_session_lookup_dma_desc(sess, dma.handle));
 			if (desc && desc->getBytesNoCopy() != nullptr) {
 				dmaOk = true;
 			}
 			if (desc) desc->release();
-			(void)baldur_cdsp_session_free_dma(sess, dma.handle);
+			(void)qcom_cdsp_session_free_dma(sess, dma.handle);
 		}
 	}
-	baldur_cdsp_session_close(sess);
+	qcom_cdsp_session_close(sess);
 
 	uint32_t planOps = 0U, planBytes = 0U;
 	const int planRc = smokeVerifyFusedPlan(arch ? arch : 73U, &planOps, &planBytes);
@@ -1965,14 +1965,14 @@ cdsp_direct_smoke_ctl SYSCTL_HANDLER_ARGS
 		snprintf(gDirectSmokeText, sizeof(gDirectSmokeText),
 		         "PASS pd=0 arch=0x%x hvx128=%u dma_iova=0x%x rtt_us=%llu plan_ops=%u(%uB)",
 		         arch, hvx, dma.iova, rtt_us, planOps, planBytes);
-		baldur_boot_log("QCOM-CDSP: direct_smoke %s\n", gDirectSmokeText);
+		qcom_cdsp_log("QCOM-CDSP: direct_smoke %s\n", gDirectSmokeText);
 	} else {
 		const int failRc = rc ? rc : (planRc ? planRc : -EIO);
 		__atomic_store_n(&gDirectSmokeResult, failRc, __ATOMIC_RELAXED);
 		snprintf(gDirectSmokeText, sizeof(gDirectSmokeText),
 		         "FAIL rc=%d dma_ok=%d plan_rc=%d rtt_us=%llu",
 		         failRc, dmaOk ? 1 : 0, planRc, rtt_us);
-		baldur_boot_log("QCOM-CDSP: direct_smoke %s\n", gDirectSmokeText);
+		qcom_cdsp_log("QCOM-CDSP: direct_smoke %s\n", gDirectSmokeText);
 	}
 	return 0;
 }
@@ -2005,18 +2005,12 @@ SYSCTL_PROC(_hw, OID_AUTO, qcom_cdsp_direct_smoke, CTLTYPE_INT | CTLFLAG_RW | CT
 SYSCTL_PROC(_hw, OID_AUTO, qcom_cdsp_direct_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, cdsp_direct_status_read, "A", "Last kernel-direct CDSP smoke result");
 
-SYSCTL_PROC(_hw, OID_AUTO, baldur_cdsp_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    NULL, 0, cdsp_status_read, "A", "SM8550 Hexagon HTP v73 CDSP/NPU PAS, SMMU & FastRPC status");
-
-SYSCTL_PROC(_hw, OID_AUTO, baldur_cdsp_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, cdsp_probe_ctl, "I", "Write 1 to cold-boot SM8550 Hexagon HTP v73 CDSP/NPU");
-
 } /* namespace */
 
 /* --- Public kernel & IOUserClient bridge API --- */
 
 extern "C" void
-baldur_cdsp_start(void)
+qcom_cdsp_start(void)
 {
 	uint32_t enable = 0U;
 	(void)PE_parse_boot_argn("cdsp", &enable, sizeof(enable));
@@ -2026,7 +2020,7 @@ baldur_cdsp_start(void)
 }
 
 extern "C" int
-baldur_cdsp_ready(void)
+qcom_cdsp_ready(void)
 {
 	CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
 	return rt && __atomic_load_n(&rt->stage, __ATOMIC_ACQUIRE) == kStageReady &&
@@ -2035,14 +2029,14 @@ baldur_cdsp_ready(void)
 }
 
 extern "C" int
-baldur_cdsp_get_status(struct baldur_cdsp_status_out *out)
+qcom_cdsp_get_status(struct qcom_cdsp_status_out *out)
 {
 	if (!out) return -EINVAL;
 	memset(out, 0, sizeof(*out));
-	out->abi_version = BALDUR_CDSP_ABI_VERSION;
+	out->abi_version = QCOM_CDSP_ABI_VERSION;
 	CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
 	if (!rt) return 0;
-	out->ready       = static_cast<uint32_t>(baldur_cdsp_ready());
+	out->ready       = static_cast<uint32_t>(qcom_cdsp_ready());
 	out->stage       = __atomic_load_n(&rt->stage, __ATOMIC_ACQUIRE);
 	out->last_err    = __atomic_load_n(&rt->lastErr, __ATOMIC_ACQUIRE);
 	out->cb_reg      = rt->cbReg;
@@ -2064,20 +2058,20 @@ baldur_cdsp_get_status(struct baldur_cdsp_status_out *out)
 }
 
 extern "C" void *
-baldur_cdsp_session_open(void)
+qcom_cdsp_session_open(void)
 {
 	CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
-	if (!rt || !baldur_cdsp_ready()) return nullptr;
+	if (!rt || !qcom_cdsp_ready()) return nullptr;
 	auto *s = static_cast<CdspSession *>(IOMallocData(sizeof(CdspSession)));
 	if (!s) return nullptr;
 	memset(s, 0, sizeof(*s));
 	s->clientId = __atomic_fetch_add(&rt->nextClientId, 1, __ATOMIC_RELAXED);
-	s->pd = BALDUR_CDSP_PD_ROOT;
+	s->pd = QCOM_CDSP_PD_ROOT;
 	return s;
 }
 
 extern "C" void
-baldur_cdsp_session_close(void *sess)
+qcom_cdsp_session_close(void *sess)
 {
 	auto *s = static_cast<CdspSession *>(sess);
 	if (!s) return;
@@ -2092,10 +2086,10 @@ baldur_cdsp_session_close(void *sess)
 			rt->reverse->pending = false;
 		}
 		IOLockUnlock(rt->lock);
-		baldur_cdsp_karg id = { &s->clientId, sizeof(s->clientId), false, 0U, 0U };
+		qcom_cdsp_karg id = { &s->clientId, sizeof(s->clientId), false, 0U, 0U };
 		int32_t rv = 0;
-		int rc = cdspInvokeRaw(rt, s->pd, s->clientId, BALDUR_FRPC_HDL_INIT,
-		                    BALDUR_FRPC_SC_INIT_RELEASE, &id, 1U, 2000U, &rv);
+		int rc = cdspInvokeRaw(rt, s->pd, s->clientId, QCOM_FRPC_HDL_INIT,
+		                    QCOM_FRPC_SC_INIT_RELEASE, &id, 1U, 2000U, &rv);
 		released = !rc && !rv;
 	}
 	CdspReverse *oldRev = nullptr;
@@ -2122,7 +2116,7 @@ baldur_cdsp_session_close(void *sess)
 		if (userPd) ++rt->dmaDrains;
 		for (auto &entry : s->dmas) {
 			if (!entry.used) continue;
-			if (!rt->mmuInited || !baldur_cdsp_mmu_unmap(&rt->mmu, entry.iova))
+			if (!rt->mmuInited || !qcom_cdsp_mmu_unmap(&rt->mmu, entry.iova))
 				rt->mmu.sync_failed = true;
 		}
 		const bool synced = !rt->mmu.sync_failed;
@@ -2141,7 +2135,7 @@ baldur_cdsp_session_close(void *sess)
 		if (rt->mmu.sync_failed) {
 			for (auto &entry : s->dmas) {
 				if (!entry.used) continue;
-				if (rt->heldCount < BALDUR_CDSP_MMU_MAX_MAPS)
+				if (rt->heldCount < QCOM_CDSP_MMU_MAX_MAPS)
 					rt->held[rt->heldCount++] = entry.desc;
 				entry.used = false; /* leave prepared and pinned until reboot */
 			}
@@ -2162,19 +2156,19 @@ baldur_cdsp_session_close(void *sess)
 }
 
 extern "C" int
-baldur_cdsp_session_attach(void *sess, const struct baldur_cdsp_attach_req *req,
-                           struct baldur_cdsp_attach_out *out)
+qcom_cdsp_session_attach(void *sess, const struct qcom_cdsp_attach_req *req,
+                           struct qcom_cdsp_attach_out *out)
 {
 	auto *s = static_cast<CdspSession *>(sess);
 	CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
 	if (!s || !rt || !req || !out) return -EINVAL;
 	memset(out, 0, sizeof(*out));
-	const uint32_t pd = (req->pd <= BALDUR_CDSP_PD_SENSORS) ? req->pd : BALDUR_CDSP_PD_ROOT;
+	const uint32_t pd = (req->pd <= QCOM_CDSP_PD_SENSORS) ? req->pd : QCOM_CDSP_PD_ROOT;
 	uint32_t tgid = static_cast<uint32_t>(s->clientId);
-	struct baldur_cdsp_karg a[1] = { { &tgid, sizeof(tgid), false, 0U, 0U } };
+	struct qcom_cdsp_karg a[1] = { { &tgid, sizeof(tgid), false, 0U, 0U } };
 	int32_t rv = -1;
-	int rc = cdspInvokeRaw(rt, pd, s->clientId, BALDUR_FRPC_HDL_INIT,
-	                       BALDUR_FRPC_SC_INIT_ATTACH, a, 1U, 3000U, &rv);
+	int rc = cdspInvokeRaw(rt, pd, s->clientId, QCOM_FRPC_HDL_INIT,
+	                       QCOM_FRPC_SC_INIT_ATTACH, a, 1U, 3000U, &rv);
 	if (rc == 0 && rv == 0) {
 		s->pd = pd;
 		s->attached = true;
@@ -2186,8 +2180,8 @@ baldur_cdsp_session_attach(void *sess, const struct baldur_cdsp_attach_req *req,
 }
 
 extern "C" int
-baldur_cdsp_session_create_pd(void *sess, const struct baldur_cdsp_attach_req *req,
-                              struct baldur_cdsp_attach_out *out)
+qcom_cdsp_session_create_pd(void *sess, const struct qcom_cdsp_attach_req *req,
+                              struct qcom_cdsp_attach_out *out)
 {
 	auto *s = static_cast<CdspSession *>(sess);
 	CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
@@ -2210,7 +2204,7 @@ baldur_cdsp_session_create_pd(void *sess, const struct baldur_cdsp_attach_req *r
 		if (fileIova == 0U || fileSize == 0U || fileSize > fileSpan) {
 			return -EINVAL;
 		}
-	} else if ((req->attrs & BALDUR_FASTRPC_MODE_UNSIGNED_MODULE) != 0U) {
+	} else if ((req->attrs & QCOM_FASTRPC_MODE_UNSIGNED_MODULE) != 0U) {
 		/* First probe UFS LUN 4 standalone ext4 dsp_b/dsp_a (Android /vendor/dsp mount). */
 		static const char *const kDspShellPaths[] = {
 			"cdsp/fastrpc_shell_unsigned_3",
@@ -2229,7 +2223,7 @@ baldur_cdsp_session_create_pd(void *sess, const struct baldur_cdsp_attach_req *r
 		const char *loadedFrom = nullptr;
 		const char *loadedPath = nullptr;
 		for (unsigned k = 0U; k < 4U && !shData; ++k) {
-			if (baldur_ufs_read_dsp_fw(kDspShellPaths[k], &shData, &shLen) == 0 &&
+			if (qcom_ufs_read_dsp_fw(kDspShellPaths[k], &shData, &shLen) == 0 &&
 			    shData && shLen > 0U && shLen <= (2U << 20)) {
 				loadedFrom = "dsp_a/b";
 				loadedPath = kDspShellPaths[k];
@@ -2238,7 +2232,7 @@ baldur_cdsp_session_create_pd(void *sess, const struct baldur_cdsp_attach_req *r
 			if (shData) { IOFreeData(shData, shLen); shData = nullptr; shLen = 0U; }
 		}
 		for (unsigned k = 0U; k < 4U && !shData; ++k) {
-			if (baldur_ufs_read_vendor_fw(kVendorShellPaths[k], &shData, &shLen) == 0 &&
+			if (qcom_ufs_read_vendor_fw(kVendorShellPaths[k], &shData, &shLen) == 0 &&
 			    shData && shLen > 0U && shLen <= (2U << 20)) {
 				loadedFrom = "super/vendor";
 				loadedPath = kVendorShellPaths[k];
@@ -2247,10 +2241,10 @@ baldur_cdsp_session_create_pd(void *sess, const struct baldur_cdsp_attach_req *r
 			if (shData) { IOFreeData(shData, shLen); shData = nullptr; shLen = 0U; }
 		}
 		if (shData && shLen > 0U) {
-			baldur_cdsp_alloc_dma_out shMem = {};
-			if (baldur_cdsp_session_alloc_dma(s, shLen, &shMem) == 0) {
+			qcom_cdsp_alloc_dma_out shMem = {};
+			if (qcom_cdsp_session_alloc_dma(s, shLen, &shMem) == 0) {
 				auto *desc = static_cast<IOBufferMemoryDescriptor *>(
-				    baldur_cdsp_session_lookup_dma_desc(s, shMem.handle));
+				    qcom_cdsp_session_lookup_dma_desc(s, shMem.handle));
 				if (desc && desc->getBytesNoCopy()) {
 					memcpy(desc->getBytesNoCopy(), shData, shLen);
 					cleanToPoc(desc->getBytesNoCopy(), shLen, false);
@@ -2260,18 +2254,18 @@ baldur_cdsp_session_create_pd(void *sess, const struct baldur_cdsp_attach_req *r
 					fileIova = shMem.iova;
 					fileSpan = static_cast<uint32_t>(shMem.size);
 					fileSize = static_cast<uint32_t>(shLen);
-					baldur_boot_log("BALDUR-CDSP: auto-loaded %s (%zu B) from UFS %s -> iova=0x%x\n",
+					qcom_cdsp_log("QCOM-CDSP: auto-loaded %s (%zu B) from UFS %s -> iova=0x%x\n",
 					                loadedPath, shLen, loadedFrom, fileIova);
 				} else {
 					if (desc) desc->release();
-					(void)baldur_cdsp_session_free_dma(s, shMem.handle);
+					(void)qcom_cdsp_session_free_dma(s, shMem.handle);
 				}
 			}
 			IOFreeData(shData, shLen);
 		}
 	}
 
-	char name[] = "BaldurCdsp";
+	char name[] = "QcomCdsp";
 	uint32_t attrsVal = req->attrs;
 	uint32_t siglenVal = 0U;
 	uint32_t initArgs[] = { static_cast<uint32_t>(s->clientId), sizeof(name),
@@ -2279,55 +2273,55 @@ baldur_cdsp_session_create_pd(void *sess, const struct baldur_cdsp_attach_req *r
 	/* Match Linux drivers/misc/fastrpc.c: >=8 MiB for unsigned PD (1 MiB aligned IOVA). */
 	uint32_t bytes = (4U * fileSize + 0xFFFFFU) & ~0xFFFFFU;
 	if (bytes < 0x800000U) bytes = 0x800000U;
-	baldur_cdsp_alloc_dma_out mem = {};
-	int alloc = baldur_cdsp_session_alloc_dma(s, bytes, &mem);
+	qcom_cdsp_alloc_dma_out mem = {};
+	int alloc = qcom_cdsp_session_alloc_dma(s, bytes, &mem);
 	if (alloc) {
 		if (s->shellHandle) {
 			const uint32_t sh = s->shellHandle;
 			s->shellHandle = 0U;
-			(void)baldur_cdsp_session_free_dma(s, sh);
+			(void)qcom_cdsp_session_free_dma(s, sh);
 		}
 		return alloc;
 	}
 	s->initHandle = mem.handle;
-	baldur_fastrpc_phy_page page = { mem.dsp_addr, mem.size };
-	baldur_cdsp_karg a[4] = {
+	qcom_fastrpc_phy_page page = { mem.dsp_addr, mem.size };
+	qcom_cdsp_karg a[4] = {
 		{ initArgs, sizeof(initArgs), false, 0U, 0U },
 		{ name, sizeof(name), false, 0U, 0U },
 		{ nullptr, fileSize, fileIova != 0U, fileIova, fileSpan },
 		{ &page, sizeof(page), false, 0U, 0U },
 	};
-	const uint32_t sc = attrsVal ? BALDUR_FRPC_SC_INIT_CREATE_ATTR : BALDUR_FRPC_SC_INIT_CREATE;
-	baldur_boot_log("BALDUR-CDSP: create_pd id=%d attrs=0x%x sc=0x%08x file=0x%x(%u) init=0x%llx(%llu)\n",
+	const uint32_t sc = attrsVal ? QCOM_FRPC_SC_INIT_CREATE_ATTR : QCOM_FRPC_SC_INIT_CREATE;
+	qcom_cdsp_log("QCOM-CDSP: create_pd id=%d attrs=0x%x sc=0x%08x file=0x%x(%u) init=0x%llx(%llu)\n",
 	                s->clientId, attrsVal, sc, fileIova, fileSize,
 	                (unsigned long long)page.addr, (unsigned long long)page.size);
 	int32_t rv = -1;
-	int rc = cdspInvokeRaw(rt, BALDUR_CDSP_PD_USER, s->clientId,
-	                       BALDUR_FRPC_HDL_INIT, sc, a, 4U, 5000U, &rv);
+	int rc = cdspInvokeRaw(rt, QCOM_CDSP_PD_USER, s->clientId,
+	                       QCOM_FRPC_HDL_INIT, sc, a, 4U, 5000U, &rv);
 	if (rc == 0 && rv == 0) {
-		s->pd = BALDUR_CDSP_PD_USER;
+		s->pd = QCOM_CDSP_PD_USER;
 		s->attached = true;
 	} else {
 		s->initHandle = 0U;
-		(void)baldur_cdsp_session_free_dma(s, mem.handle);
+		(void)qcom_cdsp_session_free_dma(s, mem.handle);
 		if (s->shellHandle) {
 			const uint32_t sh = s->shellHandle;
 			s->shellHandle = 0U;
-			(void)baldur_cdsp_session_free_dma(s, sh);
+			(void)qcom_cdsp_session_free_dma(s, sh);
 		}
 	}
 	out->dsp_retval = rv;
 	out->client_id  = s->clientId;
-	out->pd         = BALDUR_CDSP_PD_USER;
+	out->pd         = QCOM_CDSP_PD_USER;
 	return rc;
 }
 
 static int
-mapSessionDma(void *sess, uint64_t address, uint64_t size, struct baldur_cdsp_alloc_dma_out *out)
+mapSessionDma(void *sess, uint64_t address, uint64_t size, struct qcom_cdsp_alloc_dma_out *out)
 {
 	auto *s = static_cast<CdspSession *>(sess);
 	CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
-	if (!s || !rt || !out || !rt->mmuInited || size == 0ULL || size > BALDUR_CDSP_MAX_DMA_BYTES) {
+	if (!s || !rt || !out || !rt->mmuInited || size == 0ULL || size > QCOM_CDSP_MAX_DMA_BYTES) {
 		return -EINVAL;
 	}
 	memset(out, 0, sizeof(*out));
@@ -2388,8 +2382,8 @@ mapSessionDma(void *sess, uint64_t address, uint64_t size, struct baldur_cdsp_al
 	 * GLINK lock across IOSleep, so unrelated responses can still drain. */
 	while (rt->dmaDrains) (void)IOLockSleep(rt->lock, &rt->dmaDrains, THREAD_UNINT);
 	if (slot >= 0 && idx == pageCnt && !rt->mmu.sync_failed) {
-		iova = input ? baldur_cdsp_mmu_map_input(&rt->mmu, frames, pageCnt) :
-		               baldur_cdsp_mmu_map_pages(&rt->mmu, frames, pageCnt);
+		iova = input ? qcom_cdsp_mmu_map_input(&rt->mmu, frames, pageCnt) :
+		               qcom_cdsp_mmu_map_pages(&rt->mmu, frames, pageCnt);
 		if (rt->mmu.sync_failed) { rt->held[rt->heldCount++] = d; d = nullptr; }
 	}
 	uint32_t hdl = 0U;
@@ -2414,27 +2408,27 @@ mapSessionDma(void *sess, uint64_t address, uint64_t size, struct baldur_cdsp_al
 	}
 	out->handle   = hdl;
 	out->iova     = iova;
-	out->dsp_addr = baldur_cdsp_dsp_addr(rt->cbReg, iova);
+	out->dsp_addr = qcom_cdsp_dsp_addr(rt->cbReg, iova);
 	out->size     = aligned;
 	return 0;
 }
 
 extern "C" int
-baldur_cdsp_session_alloc_dma(void *sess, uint64_t size, struct baldur_cdsp_alloc_dma_out *out)
+qcom_cdsp_session_alloc_dma(void *sess, uint64_t size, struct qcom_cdsp_alloc_dma_out *out)
 {
 	return mapSessionDma(sess, 0ULL, size, out);
 }
 
 extern "C" int
-baldur_cdsp_session_import_input(void *sess, uint64_t address, uint64_t size,
-                                  struct baldur_cdsp_alloc_dma_out *out)
+qcom_cdsp_session_import_input(void *sess, uint64_t address, uint64_t size,
+                                  struct qcom_cdsp_alloc_dma_out *out)
 {
 	if (!address) return -EINVAL;
 	return mapSessionDma(sess, address, size, out);
 }
 
 extern "C" int
-baldur_cdsp_session_free_dma(void *sess, uint32_t handle)
+qcom_cdsp_session_free_dma(void *sess, uint32_t handle)
 {
 	auto *s = static_cast<CdspSession *>(sess);
 	CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
@@ -2452,7 +2446,7 @@ baldur_cdsp_session_free_dma(void *sess, uint32_t handle)
                 return -EIO;
             }
             if (rt->mmuInited && s->dmas[i].iova != 0U) {
-				if (!baldur_cdsp_mmu_unmap(&rt->mmu, s->dmas[i].iova)) {
+				if (!qcom_cdsp_mmu_unmap(&rt->mmu, s->dmas[i].iova)) {
 					rt->mmu.sync_failed = true;
 					rt->held[rt->heldCount++] = s->dmas[i].desc;
 					s->dmas[i] = {};
@@ -2474,7 +2468,7 @@ baldur_cdsp_session_free_dma(void *sess, uint32_t handle)
 }
 
 extern "C" void *
-baldur_cdsp_session_lookup_dma_desc(void *sess, uint32_t handle)
+qcom_cdsp_session_lookup_dma_desc(void *sess, uint32_t handle)
 {
 	auto *s = static_cast<CdspSession *>(sess);
 	CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
@@ -2495,19 +2489,19 @@ baldur_cdsp_session_lookup_dma_desc(void *sess, uint32_t handle)
 // Called only from dispatchLocked. Its per-client gate pins the session and
 // serializes free, close and submit until cdspInvokeRaw returns. No user IOVA.
 extern "C" int
-baldur_cdsp_session_direct(void *sess, const struct baldur_cdsp_invoke_req *req,
-                           struct baldur_cdsp_invoke_out *out)
+qcom_cdsp_session_direct(void *sess, const struct qcom_cdsp_invoke_req *req,
+                           struct qcom_cdsp_invoke_out *out)
 {
     auto *s = static_cast<CdspSession *>(sess);
     CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
-    if (!s || !rt || !req || !out || !s->attached || s->pd != BALDUR_CDSP_PD_USER ||
-        req->handle <= 2U || req->handle == BALDUR_FRPC_HDL_REMOTECTL1 ||
+    if (!s || !rt || !req || !out || !s->attached || s->pd != QCOM_CDSP_PD_USER ||
+        req->handle <= 2U || req->handle == QCOM_FRPC_HDL_REMOTECTL1 ||
         req->nbufs != 4 || req->sc != NH_DIRECT_SC ||
         req->timeout_ms > 60000U) return -EINVAL;
     out->dsp_retval = -1;
     out->transport_rc = -EINVAL;
     const auto &src = req->args[0];
-    if (src.flags != BALDUR_CDSP_ARG_INLINE || src.reserved || src.dma_handle ||
+    if (src.flags != QCOM_CDSP_ARG_INLINE || src.reserved || src.dma_handle ||
         !src.ptr || src.len < 84U || src.len > NH_DIRECT_BYTES) return -EINVAL;
     struct Workspace {
         nh_direct_plan plan;
@@ -2520,7 +2514,7 @@ baldur_cdsp_session_direct(void *sess, const struct baldur_cdsp_invoke_req *req,
     if (copyin(static_cast<user_addr_t>(src.ptr), work->wire, src.len)) {
         rc = -EFAULT;
     } else if (nh_direct_lower(work->wire, src.len, &work->plan)) {
-        baldur_cdsp_karg args[4] = {};
+        qcom_cdsp_karg args[4] = {};
         args[0].ptr = work->plan.ops;
         args[0].len = work->plan.count * sizeof(nh_direct_op);
         IOLockLock(rt->lock);
@@ -2531,7 +2525,7 @@ baldur_cdsp_session_direct(void *sess, const struct baldur_cdsp_invoke_req *req,
         for (unsigned i = 1; valid && i <= 3; ++i) {
             const auto &a = req->args[i];
             valid = false;
-            if (a.flags != BALDUR_CDSP_ARG_DMA_HANDLE || a.reserved || !a.dma_handle ||
+            if (a.flags != QCOM_CDSP_ARG_DMA_HANDLE || a.reserved || !a.dma_handle ||
                 a.dma_handle == s->poolHandle || a.dma_handle == s->shellHandle ||
                 a.dma_handle == s->initHandle || a.dma_handle == rev->images[0].dmaHandle ||
                 a.dma_handle == rev->images[1].dmaHandle ||
@@ -2559,25 +2553,25 @@ baldur_cdsp_session_direct(void *sess, const struct baldur_cdsp_invoke_req *req,
 }
 
 extern "C" int
-baldur_cdsp_session_invoke(void *sess, const struct baldur_cdsp_invoke_req *req,
-                           struct baldur_cdsp_invoke_out *out)
+qcom_cdsp_session_invoke(void *sess, const struct qcom_cdsp_invoke_req *req,
+                           struct qcom_cdsp_invoke_out *out)
 {
 	auto *s = static_cast<CdspSession *>(sess);
 	CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
 	if (!s || !rt || !req || !out) return -EINVAL;
 	memset(out, 0, sizeof(*out));
-	const uint32_t nin  = BALDUR_FRPC_SCALARS_INBUFS(req->sc);
-	const uint32_t nout = BALDUR_FRPC_SCALARS_OUTBUFS(req->sc);
-	if (req->nbufs > BALDUR_CDSP_MAX_ARGS || req->nbufs != nin + nout) return -EINVAL;
+	const uint32_t nin  = QCOM_FRPC_SCALARS_INBUFS(req->sc);
+	const uint32_t nout = QCOM_FRPC_SCALARS_OUTBUFS(req->sc);
+	if (req->nbufs > QCOM_CDSP_MAX_ARGS || req->nbufs != nin + nout) return -EINVAL;
 
-	struct baldur_cdsp_karg kargs[BALDUR_CDSP_MAX_ARGS] = {};
-	uint8_t *kbufs[BALDUR_CDSP_MAX_ARGS] = {};
-	size_t   klens[BALDUR_CDSP_MAX_ARGS] = {};
+	struct qcom_cdsp_karg kargs[QCOM_CDSP_MAX_ARGS] = {};
+	uint8_t *kbufs[QCOM_CDSP_MAX_ARGS] = {};
+	size_t   klens[QCOM_CDSP_MAX_ARGS] = {};
 	int rc = 0;
 
 	for (uint32_t i = 0U; i < req->nbufs; ++i) {
-		const struct baldur_cdsp_arg_desc &ad = req->args[i];
-		if (ad.flags == BALDUR_CDSP_ARG_DMA_HANDLE) {
+		const struct qcom_cdsp_arg_desc &ad = req->args[i];
+		if (ad.flags == QCOM_CDSP_ARG_DMA_HANDLE) {
 			if (ad.dma_handle == s->poolHandle) { rc = -EINVAL; break; }
 			uint32_t iova = 0U, span = 0U;
 			IOLockLock(rt->lock);
@@ -2599,7 +2593,7 @@ baldur_cdsp_session_invoke(void *sess, const struct baldur_cdsp_invoke_req *req,
 			kargs[i].dma_iova = iova + static_cast<uint32_t>(ad.ptr);
 			kargs[i].dma_span = span - static_cast<uint32_t>(ad.ptr);
 		} else {
-			if (ad.len > BALDUR_CDSP_MAX_INLINE_BYTES) {
+			if (ad.len > QCOM_CDSP_MAX_INLINE_BYTES) {
 				rc = -E2BIG;
 				break;
 			}
@@ -2646,7 +2640,7 @@ baldur_cdsp_session_invoke(void *sess, const struct baldur_cdsp_invoke_req *req,
 }
 
 extern "C" int
-baldur_cdsp_session_get_dsp_info(void *sess, struct baldur_cdsp_dsp_info_out *out)
+qcom_cdsp_session_get_dsp_info(void *sess, struct qcom_cdsp_dsp_info_out *out)
 {
 	auto *s = static_cast<CdspSession *>(sess);
 	CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
@@ -2655,13 +2649,13 @@ baldur_cdsp_session_get_dsp_info(void *sess, struct baldur_cdsp_dsp_info_out *ou
 	int32_t rv = -1;
 	int rc = queryInfo(rt, s->pd, s->clientId, out->attrs, &rv);
 	out->dsp_retval = rv;
-	out->count      = (rc == 0 && rv == 0) ? BALDUR_CDSP_MAX_DSP_ATTRS : 0U;
+	out->count      = (rc == 0 && rv == 0) ? QCOM_CDSP_MAX_DSP_ATTRS : 0U;
 	return rc;
 }
 
 extern "C" int
-baldur_cdsp_session_mem_map(void *sess, const struct baldur_cdsp_mem_map_req *req,
-                            bool is_unmap, struct baldur_cdsp_mem_map_out *out)
+qcom_cdsp_session_mem_map(void *sess, const struct qcom_cdsp_mem_map_req *req,
+                            bool is_unmap, struct qcom_cdsp_mem_map_out *out)
 {
 	auto *s = static_cast<CdspSession *>(sess);
 	CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
@@ -2695,17 +2689,17 @@ baldur_cdsp_session_mem_map(void *sess, const struct baldur_cdsp_mem_map_req *re
 		} mreq = { s->clientId, static_cast<int32_t>(req->dma_handle),
 		           static_cast<uint32_t>(req->offset), req->flags, req->vaddr_in, 16, 0 };
 		struct { uint64_t addr; uint64_t size; } page = {
-			baldur_cdsp_dsp_addr(rt->cbReg, iova), static_cast<uint64_t>(span)
+			qcom_cdsp_dsp_addr(rt->cbReg, iova), static_cast<uint64_t>(span)
 		};
 		uint64_t vaddrOut = 0ULL;
-		struct baldur_cdsp_karg a[4] = {
+		struct qcom_cdsp_karg a[4] = {
 			{ &mreq, sizeof(mreq), false, 0U, 0U },
 			{ &page, sizeof(page), false, 0U, 0U },
 			{ nullptr, 0U, false, 0U, 0U },
 			{ &vaddrOut, sizeof(vaddrOut), false, 0U, 0U },
 		};
-		rc = cdspInvokeRaw(rt, s->pd, s->clientId, BALDUR_FRPC_HDL_INIT,
-		                   BALDUR_FRPC_SC_INIT_MEM_MAP, a, 4U, 3000U, &rv);
+		rc = cdspInvokeRaw(rt, s->pd, s->clientId, QCOM_FRPC_HDL_INIT,
+		                   QCOM_FRPC_SC_INIT_MEM_MAP, a, 4U, 3000U, &rv);
 		out->vaddr_out = vaddrOut;
 	} else {
 		struct {
@@ -2715,24 +2709,24 @@ baldur_cdsp_session_mem_map(void *sess, const struct baldur_cdsp_mem_map_req *re
 			uint64_t len;
 		} ureq = { s->clientId, static_cast<int32_t>(req->dma_handle),
 		           req->vaddr_in, req->length ? req->length : static_cast<uint64_t>(span) };
-		struct baldur_cdsp_karg a[1] = {
+		struct qcom_cdsp_karg a[1] = {
 			{ &ureq, sizeof(ureq), false, 0U, 0U },
 		};
-		rc = cdspInvokeRaw(rt, s->pd, s->clientId, BALDUR_FRPC_HDL_INIT,
-		                   BALDUR_FRPC_SC_INIT_MEM_UNMAP, a, 1U, 3000U, &rv);
+		rc = cdspInvokeRaw(rt, s->pd, s->clientId, QCOM_FRPC_HDL_INIT,
+		                   QCOM_FRPC_SC_INIT_MEM_UNMAP, a, 1U, 3000U, &rv);
 	}
 	out->dsp_retval = rv;
 	return rc;
 }
 
 extern "C" int
-baldur_cdsp_session_listener_start(void *sess,
-                                   const struct baldur_cdsp_listener_req *req,
-                                   struct baldur_cdsp_listener_out *out)
+qcom_cdsp_session_listener_start(void *sess,
+                                   const struct qcom_cdsp_listener_req *req,
+                                   struct qcom_cdsp_listener_out *out)
 {
 	auto *s = static_cast<CdspSession *>(sess);
 	CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
-	if (!s || !rt || !req || !out || !s->attached || s->poolHandle || s->pd != BALDUR_CDSP_PD_USER) {
+	if (!s || !rt || !req || !out || !s->attached || s->poolHandle || s->pd != QCOM_CDSP_PD_USER) {
 		return -EINVAL;
 	}
 	memset(out, 0, sizeof(*out));
@@ -2779,7 +2773,7 @@ baldur_cdsp_session_listener_start(void *sess,
 		char name[] = "adsp_default_listener";
 		uint32_t in[] = {sizeof(name), 64U}, result[2] = {};
 		char error[64] = {};
-		baldur_cdsp_karg args[] = {
+		qcom_cdsp_karg args[] = {
 			{in, sizeof(in), false, 0, 0}, {name, sizeof(name), false, 0, 0},
 			{result, sizeof(result), false, 0, 0}, {error, sizeof(error), false, 0, 0}
 		};
@@ -2790,17 +2784,17 @@ baldur_cdsp_session_listener_start(void *sess,
 	}
 	if (!rc && !rv) {
 		// Pre-register a bounded private pool before the first blocking next2.
-		baldur_cdsp_alloc_dma_out pool = {};
-		rc = baldur_cdsp_session_alloc_dma(s, 8U << 20, &pool);
+		qcom_cdsp_alloc_dma_out pool = {};
+		rc = qcom_cdsp_session_alloc_dma(s, 8U << 20, &pool);
 		if (!rc) {
 			s->poolHandle = pool.handle;
 			uint32_t reqWords[] = {static_cast<uint32_t>(s->clientId), 0x1000U, 0, 0, 16, 0};
 			uint64_t page[] = {pool.dsp_addr, pool.size}, addr = 0;
-			baldur_cdsp_karg args[] = {
+			qcom_cdsp_karg args[] = {
 				{reqWords, sizeof(reqWords), false, 0, 0}, {page, sizeof(page), false, 0, 0},
 				{&addr, sizeof(addr), false, 0, 0}
 			};
-			rc = cdspInvokeRaw(rt, s->pd, s->clientId, BALDUR_FRPC_HDL_INIT,
+			rc = cdspInvokeRaw(rt, s->pd, s->clientId, QCOM_FRPC_HDL_INIT,
 			                   0x04020100U, args, 3, 3000, &rv);
 			if (!rc && !rv && addr != pool.dsp_addr) rc = -EIO;
 			if (!rc && !rv) {
@@ -2809,7 +2803,7 @@ baldur_cdsp_session_listener_start(void *sess,
 			}
 		}
 	}
-	baldur_boot_log("BALDUR-CDSP: v73 listener pool=%u rc=%d rv=0x%x\n", r->fs.page_bytes, rc, (unsigned)rv);
+	qcom_cdsp_log("QCOM-CDSP: v73 listener pool=%u rc=%d rv=0x%x\n", r->fs.page_bytes, rc, (unsigned)rv);
 	out->dsp_retval = rv;
 	out->handle     = r->handle;
 
@@ -2819,33 +2813,33 @@ baldur_cdsp_session_listener_start(void *sess,
 		for (unsigned i = 0U; i < 2U; ++i) {
 			CdspCachedImage &img = r->images[i];
 			if (!img.data || img.len == 0U) continue;
-			baldur_cdsp_alloc_dma_out dm = {};
-			if (baldur_cdsp_session_alloc_dma(s, img.len, &dm) != 0) continue;
+			qcom_cdsp_alloc_dma_out dm = {};
+			if (qcom_cdsp_session_alloc_dma(s, img.len, &dm) != 0) continue;
 			auto *desc = static_cast<IOBufferMemoryDescriptor *>(
-			    baldur_cdsp_session_lookup_dma_desc(s, dm.handle));
+			    qcom_cdsp_session_lookup_dma_desc(s, dm.handle));
 			if (desc && desc->getBytesNoCopy()) {
 				memcpy(desc->getBytesNoCopy(), img.data, img.len);
 				cleanToPoc(desc->getBytesNoCopy(), img.len, false);
 				__asm__ volatile("dsb sy" ::: "memory");
 				desc->release();
-				baldur_cdsp_mem_map_req mreq = {};
-				baldur_cdsp_mem_map_out mout = {};
+				qcom_cdsp_mem_map_req mreq = {};
+				qcom_cdsp_mem_map_out mout = {};
 				mreq.dma_handle = dm.handle;
 				mreq.flags      = 2U; /* FASTRPC_MAP_FD */
 				mreq.length     = img.len;
-				const int mrc = baldur_cdsp_session_mem_map(s, &mreq, false, &mout);
-				baldur_boot_log("BALDUR-CDSP: pre-map skel[%u] len=%u fd=%u mrc=%d rv=0x%x va=0x%llx\n",
+				const int mrc = qcom_cdsp_session_mem_map(s, &mreq, false, &mout);
+				qcom_cdsp_log("QCOM-CDSP: pre-map skel[%u] len=%u fd=%u mrc=%d rv=0x%x va=0x%llx\n",
 				                i, img.len, dm.handle, mrc, static_cast<unsigned>(mout.dsp_retval),
 				                static_cast<unsigned long long>(mout.vaddr_out));
 				if (mrc == 0 && mout.dsp_retval == 0) {
 					img.dmaHandle = dm.handle;
 					img.dspVaddr  = mout.vaddr_out;
 				} else {
-					(void)baldur_cdsp_session_free_dma(s, dm.handle);
+					(void)qcom_cdsp_session_free_dma(s, dm.handle);
 				}
 			} else {
 				if (desc) desc->release();
-				(void)baldur_cdsp_session_free_dma(s, dm.handle);
+				(void)qcom_cdsp_session_free_dma(s, dm.handle);
 			}
 		}
 	}
@@ -2864,7 +2858,7 @@ baldur_cdsp_session_listener_start(void *sess,
 	IOLockUnlock(rt->lock);
 
 	wakeWorker(rt, kEvSend);
-	baldur_boot_log("BALDUR-CDSP: reverse apps_std listener armed handle=%u\n", r->handle);
+	qcom_cdsp_log("QCOM-CDSP: reverse apps_std listener armed handle=%u\n", r->handle);
 	return 0;
 }
 

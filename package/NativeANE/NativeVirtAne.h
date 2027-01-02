@@ -1,23 +1,23 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 /*
- * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
- * Shared Kernel <-> Userspace ABI for AppleVirtIONeuralEngineDevice (BaldurANE).
+ * Qualcomm Hexagon CDSP / NativeANE (UniXNU generic)
+ * Shared Kernel <-> Userspace ABI for AppleVirtIONeuralEngineDevice (NativeANE).
  *
  * Exposes stock macOS 27.3 _ANEVirtualClient selectors:
  *   - 0x00 (open / connect scalar handshake)
  *   - 0x0e (sendGuestBuildVersion)
  *   - 0x0f (exchangeBuildVersionInfo -> 0xc0 struct)
  *   - 0x12 (getDeviceInfo -> 0x58 struct, hasANE=1)
- *   - 0x10, 0x11, 0x13..0x1e (full scalar + struct relay to baldur-aned)
+ *   - 0x10, 0x11, 0x13..0x1e (full scalar + struct relay to native-aned)
  * on type=0 app connections, and an 8-slot VM16K shared-memory relay on the
- * exclusive root type=1 baldur-aned daemon connection.
+ * exclusive root type=1 native-aned daemon connection.
  */
 #pragma once
 
 #include <stddef.h>
 #include <stdint.h>
 
-#define BALDUR_ANE_SERVICE "AppleVirtIONeuralEngineDevice"
+#define NATIVE_ANE_SERVICE "AppleVirtIONeuralEngineDevice"
 
 enum : uint32_t {
     BAN_CLIENT_APP       = 0U,
@@ -53,7 +53,7 @@ enum : uint32_t {
     BAN_PAYLOAD_CAP      = 32768U,
     BAN_PAYLOAD_OUTPUTS  = 8U,
 
-    BAN_REQUEST_MS       = 10000U, /* Default 10s (tunable via hw.baldur_ane_timeout_ms) */
+    BAN_REQUEST_MS       = 10000U, /* Default 10s (tunable via hw.native_ane_timeout_ms) */
     BAN_WAIT_MS          = 1000U,
 };
 
@@ -133,7 +133,7 @@ struct BanMailbox {
 static_assert(BAN_QUEUE_BYTES+sizeof(BanPayload)*BAN_SLOT_COUNT+sizeof(BanMailbox)<=BAN_MAPPING_BYTES);
 
 /*
- * Supplied by baldur-aned via BAN_DAEMON_READY (selector 0x102) before
+ * Supplied by native-aned via BAN_DAEMON_READY (selector 0x102) before
  * apps can negotiate hasANE=1. Allows tuning identity & capability mask
  * without re-flashing the kernel.
  */
@@ -166,5 +166,5 @@ static_assert((BAN_QUEUE_BYTES & 0x3fffU) == 0U, "VM16K alignment");
 #endif
 
 #ifdef KERNEL
-extern "C" void baldur_ane_start(void);
+extern "C" void native_ane_start(void);
 #endif
