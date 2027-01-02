@@ -833,7 +833,19 @@ for stem, extra in [('WifiNet', ('-I', str(WIFI / 'include'))), ('AppleARMBackli
 if MACOS:
     cdsp_dir = KITS / 'QcomCdsp'
     ane_dir = KITS / 'NativeANE'
+    ane_kernel_dir = ane_dir / 'kernel'
+    first_cdsp_object = len(board_objects)
     cdsp_inc = ('-I', str(cdsp_dir), '-I', str(KITS))
+    for stem in ('NativeANE', 'Validate', 'Direct'):
+        obj_ane = board_dir / ('NativeANE-' + stem + '.o')
+        compile_c(ane_kernel_dir / (stem + '.c'), obj_ane, extra=('-Oz',))
+        board_objects.append(obj_ane)
+    compile_cpp(ane_kernel_dir / 'Model.cpp', board_dir / 'NativeAneModel.o',
+                extra=('-Oz', '-Wglobal-constructors', '-Wexit-time-destructors'))
+    board_objects.append(board_dir / 'NativeAneModel.o')
+    compile_cpp(ane_kernel_dir / 'Registry.cpp', board_dir / 'NativeAneRegistry.o',
+                extra=('-Oz', '-Wglobal-constructors', '-Wexit-time-destructors'))
+    board_objects.append(board_dir / 'NativeAneRegistry.o')
     for stem in ('QcomCdspProto', 'QcomCdspMmu'):
         compile_c(cdsp_dir / (stem + '.c'), board_dir / (stem + '.o'), extra=('-Oz',) + cdsp_inc)
         board_objects.append(board_dir / (stem + '.o'))
@@ -847,6 +859,10 @@ if MACOS:
         run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol=__GLOBAL__sub_I_{stem}.cpp',
              board_dir / (stem + '.o'), board_dir / (stem + '.late.o')])
         board_objects.append(board_dir / (stem + '.late.o'))
+    # Only late MetaClass entry points may construct these drivers.
+    sections = run([llvm / 'llvm-objdump', '-h', *board_objects[first_cdsp_object:]], text=True)
+    require(not any(section in sections for section in ('__mod_init_func', '__init_offsets', '__mod_term_func')),
+            'Unexpected static initializer or finalizer in CDSP/ANE board objects')
 if USE_NATIVE_IOA2_AUDIO:
     IOA2_OUT = board_dir / 'native-ioa2-audio'
     IOA2_OUT.mkdir(parents=True, exist_ok=True)
@@ -1389,6 +1405,12 @@ if MACOS:
                 KITS / 'QcomCdsp/QcomCdspProto.h', KITS / 'QcomCdsp/QcomCdspProto.c',
                 KITS / 'QcomCdsp/QcomDirectPlan.h', KITS / 'QcomCdsp/QcomFastrpcListener.h', KITS / 'QcomCdsp/QcomCdspPas.cpp',
                 KITS / 'QcomCdsp/QcomCdspService.cpp',
+                KITS / 'NativeANE/abi/NativeAneAbi.h', KITS / 'NativeANE/abi/NativeAnePlan.h',
+                KITS / 'NativeANE/kernel/NativeANE.h', KITS / 'NativeANE/kernel/NativeANE.c',
+                KITS / 'NativeANE/kernel/Validate.c', KITS / 'NativeANE/kernel/Direct.h',
+                KITS / 'NativeANE/kernel/Direct.c', KITS / 'NativeANE/kernel/Platform.h',
+                KITS / 'NativeANE/kernel/Model.cpp', KITS / 'NativeANE/kernel/Registry.cpp',
+                KITS / 'NativeANE/kernel/QcomBridge.inc',
                 KITS / 'NativeANE/NativeVirtAne.h', KITS / 'NativeANE/NativeVirtAne.cpp',
                 Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
     if HAS_ALS_HID:

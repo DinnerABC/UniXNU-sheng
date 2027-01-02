@@ -20,6 +20,7 @@
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSString.h>
+#include <libkern/c++/OSSymbol.h>
 
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
@@ -35,6 +36,8 @@
 #include <sys/systm.h>
 
 #include "NativeVirtAne.h"
+#include "kernel/Platform.h"
+#include <IOKit/IODeviceTreeSupport.h>
 
 extern "C" {
 extern IOReturn (*baldur_ane_scratch_call)(IOUserClient *, IOExternalMethodArguments *);
@@ -230,7 +233,7 @@ void aneReleaseSurface(IOUserClient *client, uint32_t id)
 
 bool aneLookupSurface(IOUserClient *client, uint32_t id,
                       uint64_t &baseOut, uint64_t &sizeOut,
-                      IOUserClient *holder, IOReturn *errOut)
+                      IOUserClient *holder, IOReturn *errOut, bool whole = false)
 {
     baseOut = 0ULL;
     sizeOut = 0ULL;
@@ -276,6 +279,9 @@ bool aneLookupSurface(IOUserClient *client, uint32_t id,
         memcpy(&viewOffset, result + 0x40U, sizeof(viewOffset));
         ok = (outId == id && base != 0ULL && viewOffset < allocSize &&
               base <= UINT64_MAX - allocSize);
+        if (whole && (viewOffset || ((rows || rowBytes) &&
+            (!rows || !rowBytes || rows > allocSize / rowBytes || rows * rowBytes != allocSize))))
+            ok = false;
         if (ok) {
             baseOut = base + viewOffset;
             sizeOut = allocSize - viewOffset;
@@ -1005,6 +1011,226 @@ AneUC::performSurfaceIo(uint32_t op, uint32_t iosid, uint64_t offset,
     return rc;
 }
 
+// gLock protects the table and the exclusive transport lease. Never hold it
+// across user copies, IOSurface callbacks, allocation or synchronous FastRPC.
+struct NativeSlot {
+    NaModel model;
+    NaProvider provider;
+    IOUserClient *installer;
+    task_t task;
+    uint64_t generation;
+    IOUserClient *holder, *surfaces;
+    uint32_t ids[15];
+    unsigned used;
+    bool retired;
+};
+static NativeSlot *gPlans[4], *gRunning;
+static NaTransport gTransport;
+static uint64_t gToken = 0x4e41000000000000ULL;
+
+bool naTransportBound()
+{
+    IOLockLock(gLock);
+    const bool bound = aneEnabled() && gTransport.session;
+    IOLockUnlock(gLock);
+    return bound;
+}
+
+IOReturn naSetTransport(NaTransport link)
+{
+    if (!gLock) return kIOReturnNotReady;
+    if (link.session ? !naTransportReady(link) : link.handle != 0)
+        return kIOReturnBadArgument;
+    IOLockLock(gLock);
+    bool busy = gRunning || (link.session && gTransport.session);
+    for (auto slot : gPlans) if (slot) busy = true;
+    if (!busy) gTransport = link;
+    IOLockUnlock(gLock);
+    return busy ? kIOReturnBusy : kIOReturnSuccess;
+}
+
+static void destroyPlan(NativeSlot *slot)
+{
+    na_unload_model(&slot->model);
+    IOFree(slot, sizeof(*slot));
+}
+
+static IOReturn removePlan(IOUserClient *installer, uint64_t token)
+{
+    NativeSlot *drop = nullptr;
+    IOLockLock(gLock);
+    for (auto &slot : gPlans) {
+        if (!slot || slot->installer != installer ||
+            (token && token != slot->model.queue.token)) continue;
+        slot->retired = true;
+        if (slot != gRunning) drop = slot;
+        slot = nullptr;
+        IOLockUnlock(gLock);
+        if (drop) destroyPlan(drop);
+        return kIOReturnSuccess;
+    }
+    IOLockUnlock(gLock);
+    return kIOReturnNotFound;
+}
+
+static uint32_t resolveSurface(void *ctx, uint32_t id, int)
+{
+    auto provider = static_cast<NaProvider *>(ctx);
+    auto slot = static_cast<NativeSlot *>(provider->owner);
+    return slot->holder && slot->surfaces && slot->task == current_task() ? id : 0;
+}
+
+static IOMemoryDescriptor *acquireTensor(void *ctx, unsigned index, unsigned id,
+                                        const NaNode *node, uint64_t *backing)
+{
+    auto slot = static_cast<NativeSlot *>(ctx);
+    if (!slot || !node || !backing || slot->task != current_task()) return nullptr;
+    if (!id) {
+        *backing = (1ULL << 32) + index;
+        return na_private_buffer(&slot->model, index);
+    }
+    if (!slot->holder || !slot->surfaces || slot->used >= 15) return nullptr;
+    for (unsigned i = 0; i < slot->used; ++i)
+        if (slot->ids[i] == id) return nullptr;
+    uint64_t base = 0, bytes = 0;
+    if (!aneLookupSurface(slot->surfaces, id, base, bytes, slot->holder, nullptr, true))
+        return nullptr;
+    slot->ids[slot->used++] = id;
+    // Accept only whole, page-isolated linear views. Never map padding.
+    if (bytes != na_bytes(node) || ((base | bytes) & (PAGE_SIZE - 1))) return nullptr;
+    *backing = id;
+    return IOMemoryDescriptor::withAddressRange(base, bytes,
+        node->output ? kIODirectionInOut : kIODirectionOut, slot->task);
+}
+
+static IOReturn installPlan(IOUserClient *installer, task_t task, NaPlan *packet,
+                            size_t size, uint64_t *token)
+{
+    if (!installer || task != current_task() || !token) return kIOReturnBadArgument;
+    IOLockLock(gLock);
+    const uint64_t generation = gGeneration;
+    const uint64_t key = ++gToken;
+    const bool ready = aneEnabled() && gTransport.session;
+    IOLockUnlock(gLock);
+    if (!ready) return kIOReturnNotReady;
+
+    auto slot = static_cast<NativeSlot *>(IOMallocZero(sizeof(NativeSlot)));
+    if (!slot) return kIOReturnNoMemory;
+    slot->task = task;
+    slot->installer = installer;
+    slot->generation = generation;
+    slot->provider.owner = slot;
+    slot->provider.acquire = acquireTensor;
+    IOReturn rc = na_install_model(&slot->model, generation, key, packet, size,
+                                    naBackend(&slot->provider));
+    if (rc != kIOReturnSuccess) {
+        IOFree(slot, sizeof(*slot));
+        return rc;
+    }
+    IOLockLock(gLock);
+    NativeSlot **space = nullptr;
+    rc = kIOReturnNoResources;
+    for (auto &entry : gPlans) {
+        if (!entry) space = &entry;
+        else if (entry->installer == installer) {
+            space = nullptr;
+            rc = kIOReturnExclusiveAccess;
+            break;
+        }
+    }
+    if (!aneEnabled() || generation != gGeneration || !gTransport.session)
+        rc = kIOReturnNotReady;
+    else if (space) {
+        *space = slot;
+        *token = key;
+        rc = kIOReturnSuccess;
+    }
+    IOLockUnlock(gLock);
+    if (rc != kIOReturnSuccess) {
+        // The installer still owns the packet on failure.
+        for (auto md : slot->model.weights) if (md) md->release();
+        IOFree(slot, sizeof(*slot));
+    }
+    return rc;
+}
+
+static bool tryNative(AneUC *client, IOExternalMethodArguments *a, uint32_t length,
+                      uint32_t capacity, IOReturn &result)
+{
+    IOLockLock(gLock);
+    bool eligible = false;
+    for (auto slot : gPlans)
+        if (slot && slot->task == current_task() && slot->generation == client->generation)
+            eligible = true;
+    IOLockUnlock(gLock);
+    if (!eligible) return false;
+
+    uint64_t desc[2] = {};
+    if (length == sizeof(desc)) {
+        if (readStructInput(a, reinterpret_cast<uint8_t *>(desc), length) != kIOReturnSuccess ||
+            !desc[0] || desc[1] < 8 || desc[1] > 0x1ac0) return false;
+        length = static_cast<uint32_t>(desc[1]);
+    }
+    if (length < 8 || length > 0x1ac0) return false;
+    auto input = static_cast<uint8_t *>(IOMallocData(length));
+    if (!input) { result = kIOReturnNoMemory; return true; }
+    result = desc[0] ? (copyin(desc[0], input, length) ? kIOReturnVMError : kIOReturnSuccess)
+                     : readStructInput(a, input, length);
+    if (result != kIOReturnSuccess) { IOFreeData(input, length); return true; }
+    uint64_t token;
+    memcpy(&token, input, sizeof(token));
+    NativeSlot *hit = nullptr;
+    IOLockLock(gLock);
+    for (auto slot : gPlans) {
+        if (slot && slot->task == current_task() && slot->generation == client->generation &&
+            slot->model.queue.token == token) { hit = slot; break; }
+    }
+    const bool matched = hit != nullptr;
+    bool run = matched && !gRunning && aneLive(client) && capacity >= 48;
+    if (run) {
+        gRunning = hit;
+        hit->provider.transport = gTransport;
+    }
+    IOLockUnlock(gLock);
+    if (!run) {
+        IOFreeData(input, length);
+        result = capacity < 48 ? kIOReturnNoSpace : kIOReturnBusy;
+        return matched;
+    }
+
+    uint8_t reply[48] = {};
+    result = kIOReturnNotReady;
+    if (length >= 0x360 && naTransportReady(hit->provider.transport)) {
+        hit->holder = aneProcessSurfaceClient(proc_selfpid());
+        if (hit->holder) hit->surfaces = aneOpenSurfaceClient(current_task());
+        if (hit->surfaces && hit->surfaces != hit->holder) {
+            auto &seen = hit->provider.seen;
+            seen = static_cast<uint8_t *>(IOMallocZeroData(NaProvider::bitmapBytes));
+            if (seen) {
+                result = na_evaluate_model(&hit->model, client->generation, input, length,
+                                           reply, sizeof(reply), resolveSurface);
+                IOFreeData(seen, NaProvider::bitmapBytes);
+                seen = nullptr;
+            } else result = kIOReturnNoMemory;
+        }
+    }
+    IOFreeData(input, length);
+    while (hit->used) aneReleaseSurface(hit->surfaces, hit->ids[--hit->used]);
+    if (hit->surfaces) {
+        if (hit->surfaces != hit->holder) hit->surfaces->clientClose();
+        OSSafeReleaseNULL(hit->surfaces);
+    }
+    OSSafeReleaseNULL(hit->holder);
+    IOLockLock(gLock);
+    gRunning = nullptr;
+    bool retired = hit->retired;
+    IOLockUnlock(gLock);
+    if (retired) destroyPlan(hit);
+    if (result == kIOReturnSuccess)
+        result = writeStructOutput(a, reply, sizeof(reply), capacity);
+    return true;
+}
+
 IOReturn
 AneUC::submit(uint32_t selector, IOExternalMethodArguments *a)
 {
@@ -1036,6 +1262,11 @@ AneUC::submit(uint32_t selector, IOExternalMethodArguments *a)
         outScalarCap > BAN_MAX_SCALARS) {
         return kIOReturnBadArgument;
     }
+
+    IOReturn nativeResult = kIOReturnError;
+    if (selector == NA_EVALUATE &&
+        tryNative(this, a, static_cast<uint32_t>(length), outStructCap, nativeResult))
+        return nativeResult;
 
     __atomic_fetch_add(&gCallsRelay, 1U, __ATOMIC_RELAXED);
 
@@ -1692,6 +1923,26 @@ AneUC::externalMethod(
     return kIOReturnUnsupported;
 }
 
+static IOService *gScheduler;
+
+// publishAne is serialized by gPublishing. A failed optional registration
+// must never unwind the virtual device.
+static void publishScheduler(AneDevice *device)
+{
+    if (!gIODTPlane || gScheduler) return;
+    auto root = IORegistryEntry::fromPath("/", gIODTPlane);
+    if (!root) return;
+    auto existing = IORegistryEntry::fromPath("/ane", gIODTPlane);
+    if (existing) {
+        existing->release();
+        root->release();
+        return;
+    }
+    const NaInstaller api = { removePlan, installPlan };
+    gScheduler = na_publish(device, root, &api);
+    root->release();
+}
+
 static int
 publishAne()
 {
@@ -1750,6 +2001,7 @@ publishAne()
     IOLockUnlock(gLock);
 
     device->registerService();
+    publishScheduler(device);
     printf("BALDUR ANE: virtual service %s published (ABI v2)\n", BALDUR_ANE_SERVICE);
     return 0;
 }
@@ -1765,6 +2017,11 @@ unpublishAne()
     gDevice = nullptr;
     IOLockUnlock(gLock);
 
+    if (gScheduler) {
+        gScheduler->detachAbove(gIODTPlane);
+        gScheduler->terminate();
+        OSSafeReleaseNULL(gScheduler);
+    }
     if (daemon) daemon->release();
     if (device) {
         const bool ok = device->terminate();

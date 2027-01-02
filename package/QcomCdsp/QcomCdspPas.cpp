@@ -2867,3 +2867,5 @@ baldur_cdsp_session_listener_start(void *sess,
 	baldur_boot_log("BALDUR-CDSP: reverse apps_std listener armed handle=%u\n", r->handle);
 	return 0;
 }
+
+#include "../NativeANE/kernel/QcomBridge.inc"
